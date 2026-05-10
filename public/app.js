@@ -1,0 +1,777 @@
+/* =========================================================================
+   Formulae — frontend logic
+   ========================================================================= */
+
+const $src     = document.getElementById("src");
+const $preview = document.getElementById("preview");
+const $compile = document.getElementById("compile");
+const $status  = document.getElementById("status");
+const $statusLine = document.querySelector(".status-line");
+const $errbox  = document.getElementById("errbox");
+const $errlog  = document.getElementById("errlog");
+
+const STORAGE_KEY = "formulae:last";
+
+// ---------- Persistence (so a refresh doesn't lose work) ----------
+try {
+  const saved = localStorage.getItem(STORAGE_KEY);
+  if (saved) $src.value = saved;
+} catch (_) {}
+
+$src.addEventListener("input", () => {
+  try { localStorage.setItem(STORAGE_KEY, $src.value); } catch (_) {}
+  schedulePreview();
+});
+
+// ---------- Live preview (server-side pdflatex → PDF.js render) ----------
+//
+// Every time the user pauses typing, we POST the current LaTeX + preamble
+// settings to /api/preview. The server compiles to PDF (same pipeline as
+// /api/compile, no clipboard) and streams the bytes back. We render the
+// first page with PDF.js to a canvas inside the preview panel.
+//
+// Compared to the old KaTeX preview this is slower (~200 ms for simple
+// formulas, ~1–2 s when packages like tcolorbox or tikz are loaded) but
+// 100 % faithful — what you see in the preview is exactly what gets copied
+// to the clipboard on ⌘⏎.
+
+const PREVIEW_DEBOUNCE_MS = 700;
+let previewTimer = null;
+let previewController = null;   // AbortController for the in-flight request
+let previewSeq = 0;             // monotonic counter so stale results can't win
+
+function schedulePreview() {
+  clearTimeout(previewTimer);
+  previewTimer = setTimeout(runPreview, PREVIEW_DEBOUNCE_MS);
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  })[c]);
+}
+
+function setPreviewPlaceholder() {
+  $preview.classList.remove("is-loading", "has-error");
+  $preview.innerHTML =
+    '<span class="placeholder">Your formula will appear here as you type.</span>';
+}
+
+async function runPreview() {
+  const text = $src.value;
+
+  if (!text.trim()) {
+    setPreviewPlaceholder();
+    return;
+  }
+
+  // Wait for PDF.js to finish loading on first paint
+  const pdfjs = window["pdfjs-dist/build/pdf"] || window.pdfjsLib;
+  if (!pdfjs) {
+    setTimeout(runPreview, 120);
+    return;
+  }
+  if (pdfjs.GlobalWorkerOptions && !pdfjs.GlobalWorkerOptions.workerSrc) {
+    pdfjs.GlobalWorkerOptions.workerSrc =
+      "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+  }
+
+  // Cancel any in-flight request and bump the sequence number
+  if (previewController) previewController.abort();
+  const controller = new AbortController();
+  previewController = controller;
+  const mySeq = ++previewSeq;
+
+  $preview.classList.add("is-loading");
+
+  let res;
+  try {
+    res = await fetch("/api/preview", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ latex: text, preamble: buildPreambleString() }),
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err.name === "AbortError") return;
+    if (mySeq === previewSeq) {
+      $preview.classList.remove("is-loading");
+      $preview.classList.add("has-error");
+      $preview.innerHTML =
+        '<pre class="preview-error">preview server unreachable</pre>';
+    }
+    return;
+  }
+
+  // Stale response — a newer request started after this one
+  if (mySeq !== previewSeq) return;
+
+  // Successful compile → response is application/pdf
+  const ct = (res.headers.get("Content-Type") || "").toLowerCase();
+  if (res.ok && ct.startsWith("application/pdf")) {
+    const buf = await res.arrayBuffer();
+    if (mySeq !== previewSeq) return;
+    try {
+      await renderPdfIntoPreview(new Uint8Array(buf));
+      if (mySeq === previewSeq) {
+        $preview.classList.remove("is-loading", "has-error");
+      }
+    } catch (e) {
+      if (mySeq === previewSeq) {
+        $preview.classList.remove("is-loading");
+        $preview.classList.add("has-error");
+        $preview.innerHTML =
+          '<pre class="preview-error">PDF render failed: ' +
+          escapeHtml(String(e.message || e)) +
+          "</pre>";
+      }
+    }
+    return;
+  }
+
+  // Compile error → JSON with detail
+  let data = {};
+  try {
+    data = await res.json();
+  } catch (_) {}
+  if (mySeq !== previewSeq) return;
+  $preview.classList.remove("is-loading");
+  $preview.classList.add("has-error");
+  const msg = data.detail || data.error || "compile failed";
+  $preview.innerHTML =
+    '<pre class="preview-error">' + escapeHtml(msg) + "</pre>";
+}
+
+// ---- Zoom state (persisted) ----
+const ZOOM_KEY = "formulae:zoom:v1";
+const $zoomSlider = document.getElementById("zoom-slider");
+const $zoomValue  = document.getElementById("zoom-value");
+
+function loadZoom() {
+  try {
+    const v = parseFloat(localStorage.getItem(ZOOM_KEY));
+    if (!isNaN(v) && v >= 0.4 && v <= 3.0) return v;
+  } catch (_) {}
+  return 1.0;
+}
+function saveZoom(v) {
+  try { localStorage.setItem(ZOOM_KEY, String(v)); } catch (_) {}
+}
+function updateZoomLabel() {
+  $zoomValue.textContent = Math.round(zoomLevel * 100) + "%";
+}
+
+let zoomLevel = loadZoom();
+$zoomSlider.value = String(zoomLevel);
+updateZoomLabel();
+
+// ---- PDF rendering ----
+// Keep the PDF.js document alive across renders so we can re-render at
+// different zoom levels or container sizes without re-fetching.
+let currentPdfDoc = null;
+let renderSeq = 0;
+
+/**
+ * Inner content area of the .paper container, in CSS pixels, accounting
+ * for its padding. Returns {w:0, h:0} when the panel is hidden (e.g. while
+ * the user is on the preamble tab).
+ */
+function getPreviewBox() {
+  const paper = $preview.parentElement; // .paper
+  if (!paper) return { w: 0, h: 0 };
+  const cs = getComputedStyle(paper);
+  const padX = parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight);
+  const padY = parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom);
+  return {
+    w: Math.max(0, paper.clientWidth - padX),
+    h: Math.max(0, paper.clientHeight - padY),
+  };
+}
+
+async function renderPdfIntoPreview(pdfBytes) {
+  // Cleanup previous doc
+  if (currentPdfDoc) {
+    try { currentPdfDoc.cleanup(); currentPdfDoc.destroy(); } catch (_) {}
+    currentPdfDoc = null;
+  }
+  const pdfjs = window["pdfjs-dist/build/pdf"] || window.pdfjsLib;
+  const loadingTask = pdfjs.getDocument({ data: pdfBytes });
+  currentPdfDoc = await loadingTask.promise;
+  await renderCurrentPdfAtZoom();
+}
+
+async function renderCurrentPdfAtZoom() {
+  if (!currentPdfDoc) return;
+  const { w: containerW, h: containerH } = getPreviewBox();
+  if (containerW <= 0 || containerH <= 0) return; // hidden tab
+
+  const mySeq = ++renderSeq;
+  const page = await currentPdfDoc.getPage(1);
+  if (mySeq !== renderSeq) return;
+
+  const dpr = window.devicePixelRatio || 1;
+  const natural = page.getViewport({ scale: 1 });
+
+  // "Contain" fit: shrink/grow until the PDF page fills whichever of width
+  // or height runs out first, preserving aspect ratio. The user's zoom
+  // multiplies on top — values > 1 cause overflow + scrollbars in .paper.
+  const fitScale = Math.min(
+    containerW / natural.width,
+    containerH / natural.height
+  );
+  const finalScale = fitScale * zoomLevel;
+
+  // Render at finalScale × dpr for retina sharpness; display at finalScale.
+  const renderViewport = page.getViewport({ scale: finalScale * dpr });
+  const canvas = document.createElement("canvas");
+  canvas.width  = Math.round(renderViewport.width);
+  canvas.height = Math.round(renderViewport.height);
+  canvas.style.width  = (renderViewport.width  / dpr) + "px";
+  canvas.style.height = (renderViewport.height / dpr) + "px";
+
+  const ctx = canvas.getContext("2d");
+  await page.render({ canvasContext: ctx, viewport: renderViewport }).promise;
+  if (mySeq !== renderSeq) return;
+
+  $preview.innerHTML = "";
+  $preview.appendChild(canvas);
+}
+
+// Zoom slider — re-render on every input event (PDF.js render is fast)
+$zoomSlider.addEventListener("input", () => {
+  zoomLevel = parseFloat($zoomSlider.value);
+  saveZoom(zoomLevel);
+  updateZoomLabel();
+  if (currentPdfDoc) renderCurrentPdfAtZoom();
+});
+
+// Re-render when the window resizes (panel width may change)
+let resizeTimer = null;
+window.addEventListener("resize", () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => {
+    if (currentPdfDoc) renderCurrentPdfAtZoom();
+  }, 100);
+});
+
+// First paint: show placeholder; if there's saved content, schedule a render
+window.addEventListener("load", () => {
+  if ($src.value.trim()) schedulePreview();
+  else setPreviewPlaceholder();
+});
+
+// ---------- Snippet chips ----------
+document.querySelectorAll(".chip").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const text = btn.dataset.insert || "";
+    insertAtCursor($src, text);
+    $src.focus();
+    schedulePreview();
+    try { localStorage.setItem(STORAGE_KEY, $src.value); } catch (_) {}
+  });
+});
+
+function insertAtCursor(el, text) {
+  const start = el.selectionStart ?? el.value.length;
+  const end   = el.selectionEnd   ?? el.value.length;
+  const before = el.value.slice(0, start);
+  const after  = el.value.slice(end);
+  // If we're not at start of line, prepend a newline for visual separation
+  const sep = before && !before.endsWith("\n") ? "\n" : "";
+  el.value = before + sep + text + after;
+  const newCaret = (before + sep + text).length;
+  el.setSelectionRange(newCaret, newCaret);
+}
+
+// ---------- Status helpers ----------
+function setStatus(state, message) {
+  $statusLine.classList.remove("is-busy", "is-ok", "is-err");
+  if (state) $statusLine.classList.add(`is-${state}`);
+  $status.textContent = message;
+}
+
+// ---------- Compile ----------
+async function compile() {
+  const latex = $src.value.trim();
+  if (!latex) {
+    setStatus("err", "nothing to compile");
+    return;
+  }
+
+  $compile.disabled = true;
+  $errbox.hidden = true;
+  $errlog.textContent = "";
+  setStatus("busy", "compiling…");
+
+  try {
+    const res = await fetch("/api/compile", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ latex, preamble: buildPreambleString() }),
+    });
+    const data = await res.json();
+
+    if (data.ok) {
+      const kb = (data.bytes / 1024).toFixed(1);
+      setStatus("ok", `copied · ${kb} KB pdf · ⌘V into PowerPoint`);
+    } else {
+      setStatus("err", data.error || "compile failed");
+      if (data.detail) {
+        $errlog.textContent = data.detail;
+        $errbox.hidden = false;
+      }
+    }
+  } catch (e) {
+    setStatus("err", "server unreachable");
+    $errlog.textContent = String(e.message || e);
+    $errbox.hidden = false;
+  } finally {
+    $compile.disabled = false;
+  }
+}
+
+$compile.addEventListener("click", compile);
+
+// ---------- Keyboard: Cmd/Ctrl + Enter ----------
+document.addEventListener("keydown", (e) => {
+  const isCompile =
+    (e.metaKey || e.ctrlKey) && e.key === "Enter" && !e.shiftKey && !e.altKey;
+  if (isCompile) {
+    e.preventDefault();
+    compile();
+  }
+});
+
+// ---------- Tab character in textarea ----------
+$src.addEventListener("keydown", (e) => {
+  if (e.key === "Tab" && !e.shiftKey && !e.metaKey && !e.ctrlKey) {
+    e.preventDefault();
+    insertAtCursor($src, "  ");
+    schedulePreview();
+  }
+});
+
+// ---------- Recover LaTeX from a Formulae PDF on the clipboard ----------
+// The compiled PDF carries the source LaTeX in /Subject (base64-encoded with
+// a `FORMULAE/v1/` marker). The user copies a formula in PowerPoint and
+// clicks "Recover" — the server reads the PDF directly from the clipboard
+// (osascript) and returns whatever LaTeX it can extract.
+
+const $recover = document.getElementById("recover");
+
+async function recoverFromClipboard() {
+  $recover.disabled = true;
+  setStatus("busy", "reading clipboard…");
+  try {
+    const res = await fetch("/api/recover", { method: "POST" });
+    const data = await res.json();
+    if (data.ok && typeof data.latex === "string") {
+      $src.value = data.latex;
+      try { localStorage.setItem(STORAGE_KEY, $src.value); } catch (_) {}
+      $src.focus();
+      $src.setSelectionRange($src.value.length, $src.value.length);
+      schedulePreview();
+      setStatus("ok", "loaded from clipboard · edit and ⌘⏎ to recompile");
+    } else {
+      setStatus("err", data.error || "no Formulae source on clipboard");
+    }
+  } catch (e) {
+    setStatus("err", "recover failed");
+  } finally {
+    $recover.disabled = false;
+  }
+}
+
+$recover.addEventListener("click", recoverFromClipboard);
+
+// =========================================================================
+// Tabs + preamble settings
+// =========================================================================
+
+// ---- Tab switching ----
+const $tabs  = document.querySelectorAll(".tab");
+const $panes = document.querySelectorAll(".tab-pane");
+$tabs.forEach((t) => {
+  t.addEventListener("click", () => {
+    const target = t.dataset.tab;
+    $tabs.forEach((x) => {
+      const active = x === t;
+      x.classList.toggle("is-active", active);
+      x.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    $panes.forEach((p) => {
+      p.classList.toggle("is-active", p.dataset.tab === target);
+    });
+    // The preview panel was display:none on the preamble tab — its
+    // clientWidth was 0 so any compile that finished while we were over
+    // there couldn't render. Re-fit now that it's visible again.
+    if (target === "compose" && currentPdfDoc) {
+      requestAnimationFrame(() => renderCurrentPdfAtZoom());
+    }
+  });
+});
+
+// ---- Curated package list ----
+// Each entry is one toggleable item. `code` is the LaTeX inserted into the
+// preamble when the box is checked. Descriptions are HTML so we can show
+// inline <code> snippets.
+const PACKAGES = [
+  // Math symbols & letters
+  {
+    id: "mathrsfs", name: "mathrsfs",
+    desc: 'Script-style letters: <code>\\mathscr{·}</code>.',
+    code: "\\usepackage{mathrsfs}",
+  },
+  {
+    id: "dsfont", name: "dsfont",
+    desc: 'Double-stroke (blackboard) letters: <code>\\mathds{R}</code>. Alternative to <code>\\mathbb{}</code>.',
+    code: "\\usepackage{dsfont}",
+  },
+  {
+    id: "esvect", name: "esvect",
+    desc: 'Better-looking vectors: <code>\\vv{AB}</code>.',
+    code: "\\usepackage{esvect}",
+  },
+  {
+    id: "stmaryrd", name: "stmaryrd",
+    desc: 'Special math symbols: <code>\\llbracket</code>, <code>\\rrbracket</code>, <code>\\sqcap</code>, etc.',
+    code: "\\usepackage{stmaryrd}",
+  },
+  {
+    id: "wasysym", name: "wasysym",
+    desc: 'Extra symbols: <code>\\male</code>, <code>\\female</code>, <code>\\smiley</code>, astronomical signs.',
+    code: "\\usepackage{wasysym}",
+  },
+  {
+    id: "marvosym", name: "marvosym",
+    desc: 'Currency, gender, technical symbols: <code>\\Yen</code>, <code>\\Mundus</code>, etc.',
+    code: "\\usepackage{marvosym}",
+  },
+
+  // Math operations
+  {
+    id: "cancel", name: "cancel",
+    desc: 'Strikethrough math: <code>\\cancel{x}</code>, <code>\\bcancel{x}</code>, <code>\\cancelto{0}{x}</code>.',
+    code: "\\usepackage{cancel}",
+  },
+  {
+    id: "slashed", name: "slashed",
+    desc: 'Feynman slash: <code>\\slashed{p}</code>, <code>\\slashed{\\partial}</code>.',
+    code: "\\usepackage{slashed}",
+  },
+  {
+    id: "relsize", name: "relsize",
+    desc: 'Resize math relatively: <code>\\mathlarger{\\sum}</code>, <code>\\mathsmaller{·}</code>.',
+    code: "\\usepackage{relsize}",
+  },
+
+  // Theorems (without boxes)
+  {
+    id: "amsthm", name: "amsthm",
+    desc: 'Standard theorem environments via <code>\\newtheorem</code>. Use this if you don\'t want boxes.',
+    code: "\\usepackage{amsthm}",
+  },
+
+  // Diagrams
+  {
+    id: "tikz", name: "tikz",
+    desc: 'General drawing: <code>\\begin{tikzpicture} \\draw (0,0) -- (2,1); \\end{tikzpicture}</code>. Pre-loads common libraries (<em>arrows.meta, positioning, shapes, calc</em>).',
+    code: "\\usepackage{tikz}\n\\usetikzlibrary{arrows.meta,positioning,shapes,calc}",
+  },
+  {
+    id: "tikzcd", name: "tikz-cd",
+    desc: 'Commutative diagrams: <code>\\begin{tikzcd} A \\arrow{r}{f} & B \\end{tikzcd}</code>.',
+    code: "\\usepackage{tikz}\n\\usepackage{tikz-cd}",
+  },
+  {
+    id: "bayesnet", name: "bayesnet",
+    desc: 'Bayesian networks (the <code>tikz-bayesnet</code> library): node styles <code>latent</code>, <code>obs</code>, <code>det</code>, <code>const</code>, <code>factor</code>; commands <code>\\edge</code>, <code>\\plate</code>, <code>\\factor</code>, <code>\\gate</code>. Auto-loads TikZ.',
+    code: "\\usepackage{tikz}\n\\usetikzlibrary{bayesnet}",
+  },
+  {
+    id: "pgfplots", name: "pgfplots",
+    desc: 'Plot graphs and 3D surfaces inside <code>\\begin{axis}…\\end{axis}</code>.',
+    code: "\\usepackage{pgfplots}\n\\pgfplotsset{compat=newest}",
+  },
+  {
+    id: "circuitikz", name: "circuitikz",
+    desc: 'Electrical circuits: <code>\\begin{circuitikz} \\draw (0,0) to[R] (2,0); \\end{circuitikz}</code>.',
+    code: "\\usepackage{circuitikz}",
+  },
+
+  // Chemistry
+  {
+    id: "mhchem", name: "mhchem",
+    desc: 'Chemical formulas: <code>\\ce{H2SO4}</code>, <code>\\ce{Mg + 2 HCl -> MgCl2 + H2 ^}</code>.',
+    code: "\\usepackage[version=4]{mhchem}",
+  },
+  {
+    id: "chemfig", name: "chemfig",
+    desc: 'Chemical structure diagrams: <code>\\chemfig{H-O-H}</code>.',
+    code: "\\usepackage{chemfig}",
+  },
+
+  // Code & algorithms
+  {
+    id: "listings", name: "listings",
+    desc: 'Code blocks: <code>\\begin{lstlisting}[language=Python] … \\end{lstlisting}</code>. For frames, colors, etc. add <code>\\lstset{frame=single, …}</code> in your custom preamble.',
+    code: "\\usepackage{listings}",
+  },
+  {
+    id: "algorithm2e", name: "algorithm2e",
+    desc: 'Pseudocode: <code>\\begin{algorithm}[H] … \\end{algorithm}</code>. The <code>[H]</code> placement is <em>required</em> — it forces non-floating placement, which standalone documents need.',
+    code: "\\usepackage{float}\n\\usepackage[ruled,vlined]{algorithm2e}",
+  },
+];
+
+// Beamer-flavoured theorem boxes via tcolorbox. The user picks a list of
+// environments in the preamble UI; we generate one \newtcolorbox per item
+// plus its bg/title colors. No auto-numbering — the title is just literal
+// text + an optional name passed as `\begin{name}[...]`.
+//
+// The conditional title is a shared helper macro `\formulaetitle` rather
+// than inlined `\ifstrempty` inside a pgfkeys value — that confuses
+// tcolorbox's argument scanner in some nested contexts.
+
+// xcolor colour mixes — these match the look of the pre-customisable defaults
+// (blue!7!white, blue!50!black, etc.) so existing users see the same boxes
+// they had before, just now editable.
+const DEFAULT_THEOREM_ENVIRONMENTS = [
+  { name: "theorem",    title: "Theorem",    titleColor: "#000080", bgColor: "#EDEDFF" },
+  { name: "definition", title: "Definition", titleColor: "#8B0000", bgColor: "#FFEDED" },
+  { name: "lemma",      title: "Lemma",      titleColor: "#004646", bgColor: "#EDF6F6" },
+  { name: "example",    title: "Example",    titleColor: "#008000", bgColor: "#EDFFED" },
+  { name: "proof",      title: "Proof",      titleColor: "#333333", bgColor: "#F6F6F6" },
+];
+
+function defaultEnvs() {
+  return DEFAULT_THEOREM_ENVIRONMENTS.map((e) => ({ ...e }));
+}
+
+const ENV_NAME_RE = /^[a-zA-Z][a-zA-Z0-9]*$/;
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+
+function normalizeEnv(e) {
+  const safe = (s, fallback) => (typeof s === "string" ? s : fallback);
+  const safeColor = (c, fallback) =>
+    typeof c === "string" && HEX_COLOR_RE.test(c) ? c : fallback;
+  return {
+    name:       safe(e && e.name, "newbox"),
+    title:      safe(e && e.title, "Box"),
+    titleColor: safeColor(e && e.titleColor, "#333333"),
+    bgColor:    safeColor(e && e.bgColor, "#F0F0F0"),
+  };
+}
+
+function buildTheoremBoxesPreamble(envs) {
+  const valid = envs.filter(
+    (e) => e.name && ENV_NAME_RE.test(e.name)
+  );
+  if (valid.length === 0) return "";
+
+  const header = String.raw`\usepackage{etoolbox}
+\usepackage[most]{tcolorbox}
+\newcommand{\formulaetitle}[2]{#1\ifstrempty{#2}{}{ -- #2}}`;
+
+  const blocks = valid.map((env) => {
+    const bg = env.bgColor.replace("#", "").toUpperCase();
+    const tt = env.titleColor.replace("#", "").toUpperCase();
+    return String.raw`\definecolor{${env.name}bg}{HTML}{${bg}}
+\definecolor{${env.name}title}{HTML}{${tt}}
+\newtcolorbox{${env.name}}[1][]{%
+  colback=${env.name}bg, colframe=${env.name}bg, boxrule=0pt,
+  fonttitle=\bfseries, coltitle=${env.name}title,
+  title=\formulaetitle{${env.title}}{#1}
+}`;
+  });
+
+  return header + "\n\n" + blocks.join("\n\n");
+}
+
+// ---- Settings persistence ----
+const PREAMBLE_KEY = "formulae:preamble:v1";
+
+function loadPreambleSettings() {
+  try {
+    const raw = localStorage.getItem(PREAMBLE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      const envs =
+        Array.isArray(parsed.theoremEnvironments) && parsed.theoremEnvironments.length > 0
+          ? parsed.theoremEnvironments.map(normalizeEnv)
+          : defaultEnvs();
+      return {
+        packages: Array.isArray(parsed.packages) ? parsed.packages : [],
+        theoremBoxes: !!parsed.theoremBoxes,
+        theoremEnvironments: envs,
+        custom: typeof parsed.custom === "string" ? parsed.custom : "",
+      };
+    }
+  } catch (_) {}
+  return {
+    packages: [],
+    theoremBoxes: false,
+    theoremEnvironments: defaultEnvs(),
+    custom: "",
+  };
+}
+
+function savePreambleSettings(s) {
+  try { localStorage.setItem(PREAMBLE_KEY, JSON.stringify(s)); } catch (_) {}
+}
+
+let preambleSettings = loadPreambleSettings();
+
+// Build the preamble string that will be sent with each compile.
+function buildPreambleString() {
+  const parts = [];
+  for (const id of preambleSettings.packages) {
+    const def = PACKAGES.find((p) => p.id === id);
+    if (def) parts.push(def.code);
+  }
+  if (preambleSettings.theoremBoxes) {
+    const block = buildTheoremBoxesPreamble(preambleSettings.theoremEnvironments);
+    if (block) parts.push(block);
+  }
+  if (preambleSettings.custom && preambleSettings.custom.trim()) {
+    parts.push(preambleSettings.custom.trim());
+  }
+  return parts.join("\n\n");
+}
+
+// ---- Render the package list ----
+const $pkgList = document.getElementById("pkg-list");
+$pkgList.innerHTML = PACKAGES.map((p) => `
+  <label class="pkg-row">
+    <input type="checkbox" data-pkg="${p.id}" />
+    <span class="pkg-meta">
+      <span class="pkg-name">${p.name}</span>
+      <span class="pkg-desc">${p.desc}</span>
+    </span>
+  </label>
+`).join("");
+
+// Initial state from settings
+$pkgList.querySelectorAll('input[data-pkg]').forEach((cb) => {
+  cb.checked = preambleSettings.packages.includes(cb.dataset.pkg);
+  cb.addEventListener("change", () => {
+    const id = cb.dataset.pkg;
+    if (cb.checked) {
+      if (!preambleSettings.packages.includes(id)) {
+        preambleSettings.packages.push(id);
+      }
+    } else {
+      preambleSettings.packages = preambleSettings.packages.filter(x => x !== id);
+    }
+    savePreambleSettings(preambleSettings);
+    schedulePreview();
+  });
+});
+
+// ---- Theorem-boxes master toggle + editor ----
+const $thmBox    = document.querySelector('input[data-env="theoremBoxes"]');
+const $thmEditor = document.getElementById("theorem-editor");
+const $thmList   = document.getElementById("theorem-list");
+const $thmAdd    = document.getElementById("add-theorem");
+
+$thmBox.checked = preambleSettings.theoremBoxes;
+$thmEditor.hidden = !preambleSettings.theoremBoxes;
+
+$thmBox.addEventListener("change", () => {
+  preambleSettings.theoremBoxes = $thmBox.checked;
+  $thmEditor.hidden = !$thmBox.checked;
+  savePreambleSettings(preambleSettings);
+  schedulePreview();
+});
+
+function escAttr(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  })[c]);
+}
+
+function pickUnusedEnvName() {
+  const used = new Set(preambleSettings.theoremEnvironments.map((e) => e.name));
+  let i = 1;
+  while (used.has(`box${i}`)) i++;
+  return `box${i}`;
+}
+
+function renderTheoremList() {
+  const envs = preambleSettings.theoremEnvironments;
+  $thmList.innerHTML = envs
+    .map(
+      (env, i) => `
+      <div class="theorem-row" data-index="${i}">
+        <input class="thm-name"  type="text"  value="${escAttr(env.name)}"
+               pattern="^[a-zA-Z][a-zA-Z0-9]*$"
+               spellcheck="false" autocapitalize="off" autocorrect="off"
+               aria-label="environment name" />
+        <input class="thm-title" type="text"  value="${escAttr(env.title)}"
+               aria-label="display title" />
+        <input class="thm-bg"    type="color" value="${env.bgColor}"
+               aria-label="background colour" />
+        <input class="thm-tt"    type="color" value="${env.titleColor}"
+               aria-label="title colour" />
+        <button class="delete-btn" type="button" aria-label="delete environment">×</button>
+      </div>`
+    )
+    .join("");
+
+  $thmList.querySelectorAll(".theorem-row").forEach((row) => {
+    const idx = parseInt(row.dataset.index, 10);
+
+    const onField = (cls, prop) => {
+      row.querySelector(cls).addEventListener("input", (e) => {
+        preambleSettings.theoremEnvironments[idx][prop] = e.target.value;
+        savePreambleSettings(preambleSettings);
+        schedulePreview();
+      });
+    };
+    onField(".thm-name",  "name");
+    onField(".thm-title", "title");
+    onField(".thm-bg",    "bgColor");
+    onField(".thm-tt",    "titleColor");
+
+    row.querySelector(".delete-btn").addEventListener("click", () => {
+      preambleSettings.theoremEnvironments.splice(idx, 1);
+      savePreambleSettings(preambleSettings);
+      renderTheoremList();
+      schedulePreview();
+    });
+  });
+}
+
+$thmAdd.addEventListener("click", () => {
+  preambleSettings.theoremEnvironments.push({
+    name: pickUnusedEnvName(),
+    title: "Box",
+    titleColor: "#444444",
+    bgColor: "#F0F0F0",
+  });
+  savePreambleSettings(preambleSettings);
+  renderTheoremList();
+  schedulePreview();
+});
+
+renderTheoremList();
+
+// Custom preamble textarea
+const $customPreamble = document.getElementById("custom-preamble");
+$customPreamble.value = preambleSettings.custom;
+$customPreamble.addEventListener("input", () => {
+  preambleSettings.custom = $customPreamble.value;
+  savePreambleSettings(preambleSettings);
+  schedulePreview();
+});
+
+// Tab key inserts spaces in the custom preamble too
+$customPreamble.addEventListener("keydown", (e) => {
+  if (e.key === "Tab" && !e.shiftKey && !e.metaKey && !e.ctrlKey) {
+    e.preventDefault();
+    insertAtCursor($customPreamble, "  ");
+    preambleSettings.custom = $customPreamble.value;
+    savePreambleSettings(preambleSettings);
+    schedulePreview();
+  }
+});

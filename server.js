@@ -1,0 +1,433 @@
+/**
+ * latex-clipboard — local server
+ *
+ * Pipeline:
+ *   1. Wrap the user's LaTeX in a `standalone` document (auto-crops to content).
+ *   2. Compile with pdflatex in a temporary directory.
+ *   3. Read the resulting PDF and place it on the macOS clipboard as PDF data
+ *      using `osascript` (so PowerPoint/Keynote/Word paste it as a vector).
+ *   4. Delete the temp directory immediately. Nothing is kept on disk.
+ */
+
+const express = require("express");
+const fs = require("fs");
+const fsp = require("fs/promises");
+const path = require("path");
+const os = require("os");
+const { execFile, exec } = require("child_process");
+const { promisify } = require("util");
+const crypto = require("crypto");
+const { PDFDocument } = require("pdf-lib");
+
+// Magic prefix that lets us recognize *our* PDFs vs arbitrary ones when the
+// user pastes something. Bump the version if the encoding ever changes.
+const SOURCE_MARKER = "FORMULAE/v1/";
+
+const execFileP = promisify(execFile);
+const execP = promisify(exec);
+
+const PORT = process.env.PORT || 4711;
+const app = express();
+
+app.use(express.json({ limit: "2mb" }));
+app.use(express.static(path.join(__dirname, "public")));
+
+// --- LaTeX preamble ---------------------------------------------------------
+// We compile every formula in `standalone`, which uses the `preview` package
+// to crop each page to the bounding box of the visible ink.
+//
+// We deliberately do NOT pass `varwidth=\maxdimen` to standalone:
+//   - With varwidth, `\linewidth` is set to \maxdimen.
+//   - Boxed environments (tcolorbox, lstlisting frame, algorithm2e) then try
+//     to lay themselves out at \linewidth = \maxdimen, and standalone's
+//     `\sa@placebox` blows up with "Dimension too large" at \end{document}.
+//   - Pure math doesn't need varwidth to crop tightly — standalone crops to
+//     the visible ink regardless. So we lose nothing.
+//
+// The preamble is split in two so we can inject a \pdfinfo block carrying
+// the base64-encoded source between the package loads and \begin{document}.
+const PREAMBLE_HEAD = String.raw`\documentclass[border=2pt]{standalone}
+\usepackage{amsmath,amssymb,amsfonts,mathtools}
+\usepackage{bm}
+\usepackage{xcolor}
+\usepackage{siunitx}
+\usepackage{physics}
+`;
+const PREAMBLE_BEGIN = `\\begin{document}\n`;
+const POSTAMBLE = `\n\\end{document}\n`;
+
+// --- helpers ----------------------------------------------------------------
+
+function buildTexSource(userInput, extraPreamble) {
+  const src = userInput.trimEnd();
+  // Embed the original LaTeX source in /Subject as base64. Base64 only uses
+  // [A-Za-z0-9+/=] which is safe in both TeX and PDF strings — no escaping
+  // headaches. The `FORMULAE/v1/` marker lets us tell our PDFs from any other
+  // PDF the user might paste into the app.
+  //
+  // NB: only the formula source is embedded — the user's chosen extra preamble
+  // (theorem boxes, packages, custom code) lives in app settings and is NOT
+  // round-tripped via the PDF.
+  const sourceB64 = Buffer.from(src, "utf8").toString("base64");
+  const subject = SOURCE_MARKER + sourceB64;
+  const pdfInfo =
+    `\\pdfinfo{\n` +
+    `  /Title (Formulae)\n` +
+    `  /Subject (${subject})\n` +
+    `  /Creator (Formulae)\n` +
+    `}\n`;
+  const extra = (extraPreamble || "").trim();
+  const extraBlock = extra ? extra + "\n" : "";
+  return PREAMBLE_HEAD + extraBlock + pdfInfo + PREAMBLE_BEGIN + src + POSTAMBLE;
+}
+
+async function makeTempDir() {
+  const id = crypto.randomBytes(6).toString("hex");
+  const dir = path.join(os.tmpdir(), `latex-clipboard-${id}`);
+  await fsp.mkdir(dir, { recursive: true });
+  return dir;
+}
+
+async function rmRecursive(dir) {
+  try {
+    await fsp.rm(dir, { recursive: true, force: true });
+  } catch (e) {
+    // best-effort cleanup
+  }
+}
+
+/**
+ * Try to find pdflatex. If not on PATH, fall back to the standard MacTeX
+ * install location.
+ */
+let cachedPdflatexPath = null;
+async function findPdflatex() {
+  if (cachedPdflatexPath) return cachedPdflatexPath;
+
+  // 1. Try `which pdflatex`
+  try {
+    const { stdout } = await execP("which pdflatex", {
+      env: { ...process.env, PATH: process.env.PATH || "" },
+    });
+    const found = stdout.trim();
+    if (found) {
+      cachedPdflatexPath = found;
+      return found;
+    }
+  } catch (_) {}
+
+  // 2. Try common MacTeX paths
+  const candidates = [
+    "/Library/TeX/texbin/pdflatex",
+    "/usr/local/texlive/2024/bin/universal-darwin/pdflatex",
+    "/usr/local/texlive/2024/bin/x86_64-darwin/pdflatex",
+    "/usr/local/texlive/2023/bin/universal-darwin/pdflatex",
+    "/usr/local/texlive/2023/bin/x86_64-darwin/pdflatex",
+    "/opt/homebrew/bin/pdflatex",
+  ];
+  for (const p of candidates) {
+    try {
+      await fsp.access(p, fs.constants.X_OK);
+      cachedPdflatexPath = p;
+      return p;
+    } catch (_) {}
+  }
+
+  throw new Error(
+    "pdflatex not found. Make sure MacTeX is installed and /Library/TeX/texbin is on PATH."
+  );
+}
+
+/**
+ * Parse the pdflatex .log file to extract the most useful error lines.
+ * pdflatex errors begin with "!" and the next line(s) give context.
+ */
+async function extractTexError(logPath) {
+  try {
+    const log = await fsp.readFile(logPath, "utf8");
+    const lines = log.split("\n");
+    const errors = [];
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].startsWith("!")) {
+        const chunk = lines
+          .slice(i, Math.min(i + 4, lines.length))
+          .join("\n")
+          .trim();
+        errors.push(chunk);
+      }
+    }
+    if (errors.length) return errors.join("\n\n");
+    // Fallback: last ~20 non-empty lines
+    return lines.filter(Boolean).slice(-20).join("\n");
+  } catch (_) {
+    return "(could not read pdflatex log)";
+  }
+}
+
+/**
+ * Place a PDF file's contents on the macOS clipboard as PDF data.
+ * The resulting clipboard entry can be pasted as a vector into Keynote,
+ * PowerPoint (Mac), Word, Pages, etc.
+ *
+ * The four-character class code `PDF ` (note trailing space) is referenced in
+ * AppleScript via the «class PDF » syntax.
+ */
+async function copyPdfToClipboard(pdfPath) {
+  // Escape any double quotes in the path for AppleScript
+  const escaped = pdfPath.replace(/"/g, '\\"');
+  const script = `set the clipboard to (read (POSIX file "${escaped}") as «class PDF »)`;
+  await execFileP("osascript", ["-e", script]);
+}
+
+/**
+ * The reverse direction: read PDF data off the macOS clipboard and return it
+ * as a Buffer. Throws if the clipboard doesn't currently hold a PDF.
+ *
+ * AppleScript can read clipboard data of class «class PDF » directly, but
+ * can't easily hand binary back to us via stdout — so we round-trip through a
+ * temp file that we delete in `finally`.
+ */
+async function readPdfFromClipboard() {
+  const tmpFile = path.join(
+    os.tmpdir(),
+    `formulae-clip-${crypto.randomBytes(6).toString("hex")}.pdf`
+  );
+  const escaped = tmpFile.replace(/"/g, '\\"');
+
+  try {
+    const { stdout } = await execFileP("osascript", [
+      "-e", "try",
+      "-e", `set pdfData to the clipboard as «class PDF »`,
+      "-e", `set f to open for access (POSIX file "${escaped}") with write permission`,
+      "-e", `set eof of f to 0`,
+      "-e", `write pdfData to f`,
+      "-e", `close access f`,
+      "-e", `return "ok"`,
+      "-e", "on error errMsg",
+      "-e", "try",
+      "-e", `close access (POSIX file "${escaped}")`,
+      "-e", "end try",
+      "-e", `return "error:" & errMsg`,
+      "-e", "end try",
+    ]);
+
+    const out = stdout.trim();
+    if (!out.startsWith("ok")) {
+      throw new Error(out.replace(/^error:/, "") || "no PDF on clipboard");
+    }
+    return await fsp.readFile(tmpFile);
+  } finally {
+    try { await fsp.unlink(tmpFile); } catch (_) {}
+  }
+}
+
+/**
+ * Pull the LaTeX source out of a Formulae-compiled PDF. Tries pdf-lib first
+ * (proper PDF parsing, handles both literal and hex-encoded /Subject strings)
+ * and falls back to a raw-byte regex scan in case the PDF has been rewritten
+ * by an intermediary (e.g. PowerPoint) in a way that pdf-lib can't load.
+ */
+async function extractLatexFromPdfBuffer(buf) {
+  let subject = "";
+  try {
+    const pdfDoc = await PDFDocument.load(buf, {
+      ignoreEncryption: true,
+      updateMetadata: false,
+    });
+    subject = pdfDoc.getSubject() || "";
+  } catch (_) {
+    // pdf-lib couldn't parse it — fall through to byte scan
+  }
+
+  if (!subject || !subject.includes(SOURCE_MARKER)) {
+    const haystack = buf.toString("latin1");
+    const re = new RegExp(
+      SOURCE_MARKER.replace(/\//g, "\\/") + "([A-Za-z0-9+/=]+)"
+    );
+    const m = haystack.match(re);
+    if (m) subject = SOURCE_MARKER + m[1];
+  }
+
+  if (!subject || !subject.startsWith(SOURCE_MARKER)) {
+    return {
+      ok: false,
+      error: "This PDF doesn't carry a Formulae source.",
+    };
+  }
+
+  try {
+    const b64 = subject.slice(SOURCE_MARKER.length);
+    const latex = Buffer.from(b64, "base64").toString("utf8");
+    return { ok: true, latex };
+  } catch (e) {
+    return {
+      ok: false,
+      error: "Source marker found, but could not decode it.",
+    };
+  }
+}
+
+// --- routes -----------------------------------------------------------------
+
+/**
+ * Run pdflatex on the user's LaTeX inside a fresh temp dir. Returns the temp
+ * dir path and the path to the produced PDF, or throws an Error with a
+ * `.detail` field carrying the parsed pdflatex error log.
+ *
+ * Caller is responsible for cleaning up the returned workDir.
+ */
+async function compilePdf(userLatex, extraPreamble) {
+  const pdflatex = await findPdflatex();
+  const workDir = await makeTempDir();
+  const jobname = "formula";
+  const texPath = path.join(workDir, `${jobname}.tex`);
+  const pdfPath = path.join(workDir, `${jobname}.pdf`);
+  const logPath = path.join(workDir, `${jobname}.log`);
+
+  await fsp.writeFile(
+    texPath,
+    buildTexSource(userLatex, extraPreamble),
+    "utf8"
+  );
+
+  try {
+    await execFileP(
+      pdflatex,
+      [
+        "-interaction=nonstopmode",
+        "-halt-on-error",
+        `-jobname=${jobname}`,
+        texPath,
+      ],
+      { cwd: workDir, timeout: 30000 }
+    );
+  } catch (compileErr) {
+    const detail = await extractTexError(logPath);
+    const err = new Error("LaTeX compilation failed.");
+    err.detail = detail;
+    err.workDir = workDir;
+    throw err;
+  }
+
+  try {
+    await fsp.access(pdfPath, fs.constants.R_OK);
+  } catch (_) {
+    const err = new Error("Compilation succeeded but no PDF was produced.");
+    err.workDir = workDir;
+    throw err;
+  }
+
+  return { workDir, pdfPath };
+}
+
+app.post("/api/compile", async (req, res) => {
+  const userLatex = (req.body && req.body.latex) || "";
+  const extraPreamble = (req.body && req.body.preamble) || "";
+  if (!userLatex.trim()) {
+    return res.status(400).json({ ok: false, error: "Empty input." });
+  }
+
+  let workDir;
+  try {
+    const result = await compilePdf(userLatex, extraPreamble);
+    workDir = result.workDir;
+
+    try {
+      await copyPdfToClipboard(result.pdfPath);
+    } catch (clipErr) {
+      return res.status(500).json({
+        ok: false,
+        error: "Could not write to clipboard.",
+        detail: String(clipErr.message || clipErr),
+      });
+    }
+
+    const stat = await fsp.stat(result.pdfPath);
+    res.json({ ok: true, bytes: stat.size });
+  } catch (err) {
+    if (err.workDir) workDir = err.workDir;
+    if (err.detail) {
+      res.status(400).json({
+        ok: false,
+        error: err.message || "Compile failed.",
+        detail: err.detail,
+      });
+    } else {
+      res.status(500).json({
+        ok: false,
+        error: String(err.message || err),
+      });
+    }
+  } finally {
+    if (workDir) rmRecursive(workDir);
+  }
+});
+
+/**
+ * Same compile pipeline, but instead of touching the clipboard we stream the
+ * raw PDF back to the client. The client renders it via PDF.js. On compile
+ * error, we return JSON with the parsed error log instead.
+ */
+app.post("/api/preview", async (req, res) => {
+  const userLatex = (req.body && req.body.latex) || "";
+  const extraPreamble = (req.body && req.body.preamble) || "";
+  if (!userLatex.trim()) {
+    return res.status(400).json({ ok: false, error: "Empty input." });
+  }
+
+  let workDir;
+  try {
+    const result = await compilePdf(userLatex, extraPreamble);
+    workDir = result.workDir;
+    const pdfBuffer = await fsp.readFile(result.pdfPath);
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Length", pdfBuffer.length);
+    res.send(pdfBuffer);
+  } catch (err) {
+    if (err.workDir) workDir = err.workDir;
+    res.status(400).json({
+      ok: false,
+      error: err.message || "Compile failed.",
+      detail: err.detail || "",
+    });
+  } finally {
+    if (workDir) rmRecursive(workDir);
+  }
+});
+
+app.post("/api/recover", async (_req, res) => {
+  let pdfBuffer;
+  try {
+    pdfBuffer = await readPdfFromClipboard();
+  } catch (e) {
+    return res.status(404).json({
+      ok: false,
+      error:
+        "No PDF on the clipboard. Copy a Formulae-compiled formula from PowerPoint (or anywhere else) first.",
+    });
+  }
+  if (!pdfBuffer || !pdfBuffer.length) {
+    return res
+      .status(404)
+      .json({ ok: false, error: "Clipboard PDF was empty." });
+  }
+
+  const result = await extractLatexFromPdfBuffer(pdfBuffer);
+  if (result.ok) res.json(result);
+  else res.status(404).json(result);
+});
+
+app.get("/api/health", async (_req, res) => {
+  try {
+    const p = await findPdflatex();
+    res.json({ ok: true, pdflatex: p, platform: process.platform });
+  } catch (e) {
+    res.json({ ok: false, error: String(e.message || e), platform: process.platform });
+  }
+});
+
+app.listen(PORT, "127.0.0.1", () => {
+  const url = `http://localhost:${PORT}`;
+  console.log(`\n  latex-clipboard running at ${url}`);
+  console.log(`  Press Ctrl+C to stop.\n`);
+});

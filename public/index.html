@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Formulae · LaTeX → clipboard</title>
+
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,400;0,9..144,600;1,9..144,400;1,9..144,600&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;1,6..72,400&family=JetBrains+Mono:wght@400;500&display=swap"
+      rel="stylesheet"
+    />
+
+    <script
+      defer
+      src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"
+      crossorigin="anonymous"
+    ></script>
+
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <div class="grain" aria-hidden="true"></div>
+
+    <header class="masthead">
+      <div class="mast-left">
+        <span class="mark">¶</span>
+        <h1>Formul<em>æ</em></h1>
+      </div>
+      <nav class="tabs" role="tablist">
+        <button class="tab is-active" data-tab="compose" role="tab" aria-selected="true">composition</button>
+        <button class="tab" data-tab="preamble" role="tab" aria-selected="false">preamble</button>
+      </nav>
+    </header>
+
+    <div class="tab-pane is-active" data-tab="compose">
+      <main class="workbench">
+        <section class="panel panel--input">
+          <div class="panel-head">
+            <span class="panel-label">i. <em>composition</em></span>
+            <span class="panel-hint">use <code>$…$</code>, <code>\[…\]</code>, or environments</span>
+          </div>
+          <textarea
+            id="src"
+            spellcheck="false"
+            autocomplete="off"
+            autocapitalize="off"
+            autocorrect="off"
+            placeholder="\[ e^{i\pi} + 1 = 0 \]"
+          ></textarea>
+          <div class="snippets">
+            <button class="chip" data-insert="\[ \frac{a}{b} \]">fraction</button>
+            <button class="chip" data-insert="\[ \int_{a}^{b} f(x)\,dx \]">integral</button>
+            <button class="chip" data-insert="\[ \sum_{n=1}^{\infty} \frac{1}{n^2} = \frac{\pi^2}{6} \]">sum</button>
+            <button class="chip" data-insert="\[ \begin{pmatrix} a &amp; b \\ c &amp; d \end{pmatrix} \]">matrix</button>
+            <button class="chip" data-insert="\[&#10;  \begin{aligned}&#10;    a &amp;= b + c \\&#10;    d &amp;= e - f&#10;  \end{aligned}&#10;\]">aligned</button>
+            <button class="chip" data-insert="\[ \lim_{x \to 0} \frac{\sin x}{x} = 1 \]">limit</button>
+          </div>
+        </section>
+
+        <section class="panel panel--preview">
+          <div class="panel-head">
+            <span class="panel-label">ii. <em>impression</em></span>
+            <div class="zoom-control">
+              <span class="zoom-label">size</span>
+              <input
+                type="range"
+                id="zoom-slider"
+                min="0.4"
+                max="3"
+                step="0.05"
+                value="1"
+                aria-label="preview zoom"
+              />
+              <span class="zoom-value" id="zoom-value">100%</span>
+            </div>
+          </div>
+          <div class="paper">
+            <div id="preview" class="preview-content">
+              <span class="placeholder">Your formula will appear here as you type.</span>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <div class="tab-pane" data-tab="preamble">
+      <main class="preamble-pane">
+        <header class="preamble-head">
+          <span class="panel-label">iii. <em>preamble</em></span>
+          <span class="panel-hint">added to every compile · not stored in the PDF</span>
+        </header>
+
+        <section class="prblock">
+          <h2 class="prblock-title">Packages</h2>
+          <p class="prblock-desc">Optional LaTeX packages. Each one is loaded only when checked.</p>
+          <div class="pkg-list" id="pkg-list"><!-- populated by app.js --></div>
+        </section>
+
+        <section class="prblock">
+          <h2 class="prblock-title">Environments</h2>
+          <p class="prblock-desc">Higher-level constructs built on top of packages.</p>
+          <div class="pkg-list">
+            <label class="pkg-row">
+              <input type="checkbox" data-env="theoremBoxes" />
+              <span class="pkg-meta">
+                <span class="pkg-name">theorem boxes <span class="pkg-tag">beamer-style</span></span>
+                <span class="pkg-desc">
+                  Defines shaded LaTeX environments using <code>tcolorbox</code>.
+                  Use as <code>\begin{theorem}[Pythagoras] … \end{theorem}</code>
+                  (the optional argument is the box's subtitle). Edit, recolour,
+                  or add new ones below.
+                </span>
+              </span>
+            </label>
+          </div>
+
+          <div class="theorem-editor" id="theorem-editor" hidden>
+            <div class="theorem-list-head">
+              <span>name</span>
+              <span>title</span>
+              <span>bg</span>
+              <span>title</span>
+              <span></span>
+            </div>
+            <div class="theorem-list" id="theorem-list"><!-- rendered by app.js --></div>
+            <button class="add-theorem" id="add-theorem" type="button">+ add environment</button>
+          </div>
+        </section>
+
+        <section class="prblock">
+          <h2 class="prblock-title">Custom preamble</h2>
+          <p class="prblock-desc">
+            Any LaTeX you put here is inserted verbatim before <code>\begin{document}</code>
+            (after the standard packages, after the toggles above). Use it for
+            <code>\newcommand</code>s, extra <code>\usepackage</code> lines, color tweaks, etc.
+          </p>
+          <textarea
+            id="custom-preamble"
+            spellcheck="false"
+            autocomplete="off"
+            autocapitalize="off"
+            autocorrect="off"
+            rows="8"
+            placeholder="% e.g.&#10;\newcommand{\R}{\mathbb{R}}&#10;\definecolor{accent}{HTML}{8B2E1B}"
+          ></textarea>
+        </section>
+
+        <p class="preamble-note">
+          Live preview (KaTeX) won't reflect any of these — compile to see the real result.
+        </p>
+      </main>
+    </div>
+
+    <footer class="actions">
+      <div class="status-line">
+        <span class="dot" id="dot"></span>
+        <span id="status">ready</span>
+      </div>
+      <div class="action-group">
+        <button id="recover" class="press press--ghost" title="Read whatever PDF is on the clipboard and recover its LaTeX source">
+          <span class="press-label">Recover from Clipboard</span>
+        </button>
+        <button id="compile" class="press">
+          <span class="press-label">Compile &amp; Copy</span>
+          <span class="press-kbd">⌘ ⏎</span>
+        </button>
+      </div>
+    </footer>
+
+    <details class="errbox" id="errbox" hidden>
+      <summary>compilation log</summary>
+      <pre id="errlog"></pre>
+    </details>
+
+    <script src="/app.js"></script>
+  </body>
+</html>
