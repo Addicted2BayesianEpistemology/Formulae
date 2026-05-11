@@ -548,6 +548,16 @@ function defaultEnvs() {
   return DEFAULT_THEOREM_ENVIRONMENTS.map((e) => ({ ...e }));
 }
 
+const COLOR_PRESETS = [
+  { id: "polimi",   label: "PoliMI",   accent: "#102C53", bg: "#F3F3F6" },
+  { id: "ocean",    label: "Ocean",    accent: "#1A3A6B", bg: "#E8F0FB" },
+  { id: "forest",   label: "Forest",   accent: "#1E4D35", bg: "#E8F5EE" },
+  { id: "burgundy", label: "Burgundy", accent: "#6B1A1A", bg: "#FBE8E8" },
+  { id: "slate",    label: "Slate",    accent: "#2C3E50", bg: "#ECF0F1" },
+  { id: "midnight", label: "Midnight", accent: "#1A1A3E", bg: "#F0F0F8" },
+  { id: "custom",   label: "Custom…",  accent: null,      bg: null      },
+];
+
 const ENV_NAME_RE = /^[a-zA-Z][a-zA-Z0-9]*$/;
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 
@@ -588,6 +598,61 @@ function buildTheoremBoxesPreamble(envs) {
   return header + "\n\n" + blocks.join("\n\n");
 }
 
+function buildPolimiBoxesPreamble(envs, sharp, noBorder) {
+  const valid = envs.filter((e) => e.name && ENV_NAME_RE.test(e.name));
+  if (valid.length === 0) return "";
+
+  const header = String.raw`\usepackage{etoolbox}
+\usepackage[most]{tcolorbox}
+\newcommand{\formulaetitle}[2]{#1\ifstrempty{#2}{}{ -- #2}}`;
+
+  const palette = String.raw`\definecolor{polimiboxaccent}{HTML}{102C53}
+\definecolor{polimiboxbg}{HTML}{F3F3F6}`;
+
+  const frameColor = noBorder ? "polimiboxbg" : "polimiboxaccent";
+  const ruleOpt   = noBorder ? "boxrule=0pt" : "boxrule=0.4pt";
+  const arcOpts   = sharp ? ",\n  arc=0pt, outer arc=0pt" : "";
+
+  const blocks = valid.map((env) => String.raw`\newtcolorbox{${env.name}}[1][]{%
+  colback=polimiboxbg, colframe=${frameColor},
+  colbacktitle=polimiboxaccent, coltitle=white,
+  fonttitle=\bfseries, ${ruleOpt}, titlerule=0pt${arcOpts},
+  toptitle=2pt, bottomtitle=2pt,
+  title=\formulaetitle{${env.title}}{#1}
+}`);
+
+  return header + "\n\n" + palette + "\n\n" + blocks.join("\n\n");
+}
+
+function buildCustomBarBoxesPreamble(envs, accentColor, bgColor, sharp, noBorder) {
+  const valid = envs.filter((e) => e.name && ENV_NAME_RE.test(e.name));
+  if (valid.length === 0) return "";
+
+  const header = String.raw`\usepackage{etoolbox}
+\usepackage[most]{tcolorbox}
+\newcommand{\formulaetitle}[2]{#1\ifstrempty{#2}{}{ -- #2}}`;
+
+  const accent = accentColor.replace("#", "").toUpperCase();
+  const bg = bgColor.replace("#", "").toUpperCase();
+
+  const palette = String.raw`\definecolor{customboxaccent}{HTML}{${accent}}
+\definecolor{customboxbg}{HTML}{${bg}}`;
+
+  const frameColor = noBorder ? "customboxbg" : "customboxaccent";
+  const ruleOpt   = noBorder ? "boxrule=0pt" : "boxrule=0.4pt";
+  const arcOpts   = sharp ? ",\n  arc=0pt, outer arc=0pt" : "";
+
+  const blocks = valid.map((env) => String.raw`\newtcolorbox{${env.name}}[1][]{%
+  colback=customboxbg, colframe=${frameColor},
+  colbacktitle=customboxaccent, coltitle=white,
+  fonttitle=\bfseries, ${ruleOpt}, titlerule=0pt${arcOpts},
+  toptitle=2pt, bottomtitle=2pt,
+  title=\formulaetitle{${env.title}}{#1}
+}`);
+
+  return header + "\n\n" + palette + "\n\n" + blocks.join("\n\n");
+}
+
 // ---- Settings persistence ----
 const PREAMBLE_KEY = "formulae:preamble:v1";
 
@@ -600,10 +665,31 @@ function loadPreambleSettings() {
         Array.isArray(parsed.theoremEnvironments) && parsed.theoremEnvironments.length > 0
           ? parsed.theoremEnvironments.map(normalizeEnv)
           : defaultEnvs();
+      // Normalise: only one style can be active at a time
+      const classic    = !!parsed.theoremBoxes;
+      const polimi     = !!parsed.theoremBoxesPolimi && !classic;
+      const customBar  = !!parsed.theoremBoxesCustomBar && !classic && !polimi;
+      const safePreset = COLOR_PRESETS.some((p) => p.id === parsed.theoremBoxesCustomBarPreset)
+        ? parsed.theoremBoxesCustomBarPreset : "polimi";
       return {
         packages: Array.isArray(parsed.packages) ? parsed.packages : [],
-        theoremBoxes: !!parsed.theoremBoxes,
+        theoremBoxes: classic,
+        theoremBoxesPolimi: polimi,
+        theoremBoxesCustomBar: customBar,
         theoremEnvironments: envs,
+        theoremBoxesCustomBarPreset: safePreset,
+        theoremBoxesCustomBarAccent: HEX_COLOR_RE.test(parsed.theoremBoxesCustomBarAccent)
+          ? parsed.theoremBoxesCustomBarAccent : "#102C53",
+        theoremBoxesCustomBarBg: HEX_COLOR_RE.test(parsed.theoremBoxesCustomBarBg)
+          ? parsed.theoremBoxesCustomBarBg : "#F3F3F6",
+        theoremBoxesPolimiNoBorder: typeof parsed.theoremBoxesPolimiNoBorder === "boolean"
+          ? parsed.theoremBoxesPolimiNoBorder : true,
+        theoremBoxesPolimiSharp: typeof parsed.theoremBoxesPolimiSharp === "boolean"
+          ? parsed.theoremBoxesPolimiSharp : true,
+        theoremBoxesCustomBarNoBorder: typeof parsed.theoremBoxesCustomBarNoBorder === "boolean"
+          ? parsed.theoremBoxesCustomBarNoBorder : false,
+        theoremBoxesCustomBarSharp: typeof parsed.theoremBoxesCustomBarSharp === "boolean"
+          ? parsed.theoremBoxesCustomBarSharp : false,
         custom: typeof parsed.custom === "string" ? parsed.custom : "",
       };
     }
@@ -611,7 +697,16 @@ function loadPreambleSettings() {
   return {
     packages: [],
     theoremBoxes: false,
+    theoremBoxesPolimi: false,
+    theoremBoxesCustomBar: false,
     theoremEnvironments: defaultEnvs(),
+    theoremBoxesCustomBarPreset: "polimi",
+    theoremBoxesCustomBarAccent: "#102C53",
+    theoremBoxesCustomBarBg: "#F3F3F6",
+    theoremBoxesPolimiNoBorder: true,
+    theoremBoxesPolimiSharp: true,
+    theoremBoxesCustomBarNoBorder: false,
+    theoremBoxesCustomBarSharp: false,
     custom: "",
   };
 }
@@ -631,6 +726,24 @@ function buildPreambleString() {
   }
   if (preambleSettings.theoremBoxes) {
     const block = buildTheoremBoxesPreamble(preambleSettings.theoremEnvironments);
+    if (block) parts.push(block);
+  }
+  if (preambleSettings.theoremBoxesPolimi) {
+    const block = buildPolimiBoxesPreamble(
+      preambleSettings.theoremEnvironments,
+      preambleSettings.theoremBoxesPolimiSharp,
+      preambleSettings.theoremBoxesPolimiNoBorder
+    );
+    if (block) parts.push(block);
+  }
+  if (preambleSettings.theoremBoxesCustomBar) {
+    const block = buildCustomBarBoxesPreamble(
+      preambleSettings.theoremEnvironments,
+      preambleSettings.theoremBoxesCustomBarAccent,
+      preambleSettings.theoremBoxesCustomBarBg,
+      preambleSettings.theoremBoxesCustomBarSharp,
+      preambleSettings.theoremBoxesCustomBarNoBorder
+    );
     if (block) parts.push(block);
   }
   if (preambleSettings.custom && preambleSettings.custom.trim()) {
@@ -668,18 +781,80 @@ $pkgList.querySelectorAll('input[data-pkg]').forEach((cb) => {
   });
 });
 
-// ---- Theorem-boxes master toggle + editor ----
-const $thmBox    = document.querySelector('input[data-env="theoremBoxes"]');
-const $thmEditor = document.getElementById("theorem-editor");
-const $thmList   = document.getElementById("theorem-list");
-const $thmAdd    = document.getElementById("add-theorem");
+// ---- Theorem-boxes master toggles + editors ----
+const $thmBox        = document.querySelector('input[data-env="theoremBoxes"]');
+const $thmBoxPolimi  = document.querySelector('input[data-env="theoremBoxesPolimi"]');
+const $thmBoxCustomBar = document.querySelector('input[data-env="theoremBoxesCustomBar"]');
+const $thmEditor     = document.getElementById("theorem-editor");
+const $polimiEditor  = document.getElementById("polimi-editor");
+const $custombarEditor = document.getElementById("custombar-editor");
+const $thmList       = document.getElementById("theorem-list");
+const $thmAdd        = document.getElementById("add-theorem");
 
-$thmBox.checked = preambleSettings.theoremBoxes;
-$thmEditor.hidden = !preambleSettings.theoremBoxes;
+// mode: "classic" | "polimi" | "custombar" | null
+function applyEnvMode(mode) {
+  $thmBox.checked          = mode === "classic";
+  $thmBoxPolimi.checked    = mode === "polimi";
+  $thmBoxCustomBar.checked = mode === "custombar";
+  $thmEditor.hidden        = mode !== "classic";
+  $polimiEditor.hidden     = mode !== "polimi";
+  $custombarEditor.hidden  = mode !== "custombar";
+}
+
+function setActiveEnvMode(mode) {
+  preambleSettings.theoremBoxes          = mode === "classic";
+  preambleSettings.theoremBoxesPolimi    = mode === "polimi";
+  preambleSettings.theoremBoxesCustomBar = mode === "custombar";
+  applyEnvMode(mode);
+  savePreambleSettings(preambleSettings);
+  schedulePreview();
+}
+
+// Apply initial state
+applyEnvMode(
+  preambleSettings.theoremBoxes          ? "classic"   :
+  preambleSettings.theoremBoxesPolimi    ? "polimi"    :
+  preambleSettings.theoremBoxesCustomBar ? "custombar" : null
+);
 
 $thmBox.addEventListener("change", () => {
-  preambleSettings.theoremBoxes = $thmBox.checked;
-  $thmEditor.hidden = !$thmBox.checked;
+  setActiveEnvMode($thmBox.checked ? "classic" : null);
+});
+$thmBoxPolimi.addEventListener("change", () => {
+  setActiveEnvMode($thmBoxPolimi.checked ? "polimi" : null);
+});
+$thmBoxCustomBar.addEventListener("change", () => {
+  setActiveEnvMode($thmBoxCustomBar.checked ? "custombar" : null);
+});
+
+// ---- Box-style options (border / corner rounding) ----
+const $polimiNoBorder    = document.getElementById("polimi-no-border");
+const $polimiSharp       = document.getElementById("polimi-sharp");
+const $custombarNoBorder = document.getElementById("custombar-no-border");
+const $custombarSharp    = document.getElementById("custombar-sharp");
+
+$polimiNoBorder.checked    = preambleSettings.theoremBoxesPolimiNoBorder;
+$polimiSharp.checked       = preambleSettings.theoremBoxesPolimiSharp;
+$custombarNoBorder.checked = preambleSettings.theoremBoxesCustomBarNoBorder;
+$custombarSharp.checked    = preambleSettings.theoremBoxesCustomBarSharp;
+
+$polimiNoBorder.addEventListener("change", () => {
+  preambleSettings.theoremBoxesPolimiNoBorder = $polimiNoBorder.checked;
+  savePreambleSettings(preambleSettings);
+  schedulePreview();
+});
+$polimiSharp.addEventListener("change", () => {
+  preambleSettings.theoremBoxesPolimiSharp = $polimiSharp.checked;
+  savePreambleSettings(preambleSettings);
+  schedulePreview();
+});
+$custombarNoBorder.addEventListener("change", () => {
+  preambleSettings.theoremBoxesCustomBarNoBorder = $custombarNoBorder.checked;
+  savePreambleSettings(preambleSettings);
+  schedulePreview();
+});
+$custombarSharp.addEventListener("change", () => {
+  preambleSettings.theoremBoxesCustomBarSharp = $custombarSharp.checked;
   savePreambleSettings(preambleSettings);
   schedulePreview();
 });
@@ -736,7 +911,7 @@ function renderTheoremList() {
     row.querySelector(".delete-btn").addEventListener("click", () => {
       preambleSettings.theoremEnvironments.splice(idx, 1);
       savePreambleSettings(preambleSettings);
-      renderTheoremList();
+      renderAllLists();
       schedulePreview();
     });
   });
@@ -750,11 +925,127 @@ $thmAdd.addEventListener("click", () => {
     bgColor: "#F0F0F0",
   });
   savePreambleSettings(preambleSettings);
-  renderTheoremList();
+  renderAllLists();
   schedulePreview();
 });
 
-renderTheoremList();
+// ---- Simple env list renderer (PoliMI + custom-bar editors) ----
+function renderSimpleList(listId) {
+  const container = document.getElementById(listId);
+  const envs = preambleSettings.theoremEnvironments;
+  container.innerHTML = envs.map((env, i) => `
+    <div class="theorem-row simple-row" data-index="${i}">
+      <input class="thm-name"  type="text" value="${escAttr(env.name)}"
+             pattern="^[a-zA-Z][a-zA-Z0-9]*$"
+             spellcheck="false" autocapitalize="off" autocorrect="off"
+             aria-label="environment name" />
+      <input class="thm-title" type="text" value="${escAttr(env.title)}"
+             aria-label="display title" />
+      <button class="delete-btn" type="button" aria-label="delete environment">×</button>
+    </div>`).join("");
+
+  container.querySelectorAll(".theorem-row").forEach((row) => {
+    const idx = parseInt(row.dataset.index, 10);
+    const onField = (cls, prop) => {
+      row.querySelector(cls).addEventListener("input", (e) => {
+        preambleSettings.theoremEnvironments[idx][prop] = e.target.value;
+        savePreambleSettings(preambleSettings);
+        schedulePreview();
+      });
+    };
+    onField(".thm-name",  "name");
+    onField(".thm-title", "title");
+    row.querySelector(".delete-btn").addEventListener("click", () => {
+      preambleSettings.theoremEnvironments.splice(idx, 1);
+      savePreambleSettings(preambleSettings);
+      renderAllLists();
+      schedulePreview();
+    });
+  });
+}
+
+function renderAllLists() {
+  renderTheoremList();
+  renderSimpleList("polimi-list");
+  renderSimpleList("custombar-list");
+}
+
+// ---- Add-environment buttons for editors 2 and 3 ----
+document.getElementById("add-polimi").addEventListener("click", () => {
+  preambleSettings.theoremEnvironments.push({
+    name: pickUnusedEnvName(),
+    title: "Box",
+    titleColor: "#444444",
+    bgColor: "#F0F0F0",
+  });
+  savePreambleSettings(preambleSettings);
+  renderAllLists();
+  schedulePreview();
+});
+
+document.getElementById("add-custombar").addEventListener("click", () => {
+  preambleSettings.theoremEnvironments.push({
+    name: pickUnusedEnvName(),
+    title: "Box",
+    titleColor: "#444444",
+    bgColor: "#F0F0F0",
+  });
+  savePreambleSettings(preambleSettings);
+  renderAllLists();
+  schedulePreview();
+});
+
+// ---- Palette preset renderer (custom-bar editor) ----
+function renderPalettePresets() {
+  const $presets = document.getElementById("palette-presets");
+  const $custom  = document.getElementById("palette-custom");
+  const current  = preambleSettings.theoremBoxesCustomBarPreset;
+
+  $presets.innerHTML = COLOR_PRESETS.map((p) => `
+    <button class="palette-preset${p.id === current ? " active" : ""}"
+            data-preset="${p.id}" type="button">
+      <span class="preset-swatch${p.id === "custom" ? " preset-swatch--custom" : ""}"
+            ${p.accent ? `style="background:${p.accent}"` : ""}></span>
+      <span class="preset-label">${p.label}</span>
+    </button>`).join("");
+
+  $presets.querySelectorAll(".palette-preset").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.preset;
+      preambleSettings.theoremBoxesCustomBarPreset = id;
+      if (id !== "custom") {
+        const preset = COLOR_PRESETS.find((p) => p.id === id);
+        preambleSettings.theoremBoxesCustomBarAccent = preset.accent;
+        preambleSettings.theoremBoxesCustomBarBg     = preset.bg;
+        document.getElementById("palette-accent").value = preset.accent;
+        document.getElementById("palette-bg").value     = preset.bg;
+      }
+      savePreambleSettings(preambleSettings);
+      renderPalettePresets();
+      schedulePreview();
+    });
+  });
+
+  $custom.hidden = current !== "custom";
+}
+
+// Wire up custom colour pickers (once, not re-wired on each renderPalettePresets call)
+document.getElementById("palette-accent").value = preambleSettings.theoremBoxesCustomBarAccent;
+document.getElementById("palette-bg").value     = preambleSettings.theoremBoxesCustomBarBg;
+
+document.getElementById("palette-accent").addEventListener("input", (e) => {
+  preambleSettings.theoremBoxesCustomBarAccent = e.target.value;
+  savePreambleSettings(preambleSettings);
+  schedulePreview();
+});
+document.getElementById("palette-bg").addEventListener("input", (e) => {
+  preambleSettings.theoremBoxesCustomBarBg = e.target.value;
+  savePreambleSettings(preambleSettings);
+  schedulePreview();
+});
+
+renderAllLists();
+renderPalettePresets();
 
 // Custom preamble textarea
 const $customPreamble = document.getElementById("custom-preamble");

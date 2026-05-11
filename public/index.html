@@ -110,7 +110,29 @@
                   Defines shaded LaTeX environments using <code>tcolorbox</code>.
                   Use as <code>\begin{theorem}[Pythagoras] … \end{theorem}</code>
                   (the optional argument is the box's subtitle). Edit, recolour,
-                  or add new ones below.
+                  or add new ones below. Cannot be combined with the other two.
+                </span>
+              </span>
+            </label>
+            <label class="pkg-row">
+              <input type="checkbox" data-env="theoremBoxesPolimi" />
+              <span class="pkg-meta">
+                <span class="pkg-name">theorem boxes <span class="pkg-tag">PoliMI style</span></span>
+                <span class="pkg-desc">
+                  Same <code>tcolorbox</code> environments, styled after the Politecnico di
+                  Milano Beamer theme: a solid title bar over a light body, all sharing one
+                  fixed colour palette. Cannot be combined with the other two.
+                </span>
+              </span>
+            </label>
+            <label class="pkg-row">
+              <input type="checkbox" data-env="theoremBoxesCustomBar" />
+              <span class="pkg-meta">
+                <span class="pkg-name">theorem boxes <span class="pkg-tag">custom bar</span></span>
+                <span class="pkg-desc">
+                  Same bar-style layout as the PoliMI variant, but with a selectable colour
+                  palette — choose a preset or pick your own accent and background colours.
+                  Cannot be combined with the other two.
                 </span>
               </span>
             </label>
@@ -126,6 +148,69 @@
             </div>
             <div class="theorem-list" id="theorem-list"><!-- rendered by app.js --></div>
             <button class="add-theorem" id="add-theorem" type="button">+ add environment</button>
+          </div>
+
+          <div class="theorem-editor" id="polimi-editor" hidden>
+            <div class="polimi-palette-preview">
+              <span class="polimi-palette-swatch">
+                <span class="polimi-palette-swatch-color" style="background:#102C53;"></span>
+                <span class="polimi-palette-swatch-label">accent · #102C53</span>
+              </span>
+              <span class="polimi-palette-swatch">
+                <span class="polimi-palette-swatch-color" style="background:#F3F3F6;"></span>
+                <span class="polimi-palette-swatch-label">body · #F3F3F6</span>
+              </span>
+            </div>
+            <div class="env-options">
+              <label class="env-option">
+                <input type="checkbox" id="polimi-no-border" />
+                no border
+              </label>
+              <label class="env-option">
+                <input type="checkbox" id="polimi-sharp" />
+                sharp corners
+              </label>
+            </div>
+            <div class="theorem-list-head simple-head">
+              <span>name</span>
+              <span>title</span>
+              <span></span>
+            </div>
+            <div class="theorem-list" id="polimi-list"><!-- rendered by app.js --></div>
+            <button class="add-theorem" id="add-polimi" type="button">+ add environment</button>
+          </div>
+
+          <div class="theorem-editor" id="custombar-editor" hidden>
+            <div class="palette-selector">
+              <div class="palette-presets" id="palette-presets"><!-- rendered by app.js --></div>
+              <div class="palette-custom" id="palette-custom" hidden>
+                <label class="palette-color-label">
+                  accent
+                  <input type="color" id="palette-accent" />
+                </label>
+                <label class="palette-color-label">
+                  body
+                  <input type="color" id="palette-bg" />
+                </label>
+              </div>
+            </div>
+            <div class="env-options">
+              <label class="env-option">
+                <input type="checkbox" id="custombar-no-border" />
+                no border
+              </label>
+              <label class="env-option">
+                <input type="checkbox" id="custombar-sharp" />
+                sharp corners
+              </label>
+            </div>
+            <div class="theorem-list-head simple-head">
+              <span>name</span>
+              <span>title</span>
+              <span></span>
+            </div>
+            <div class="theorem-list" id="custombar-list"><!-- rendered by app.js --></div>
+            <button class="add-theorem" id="add-custombar" type="button">+ add environment</button>
           </div>
         </section>
 
