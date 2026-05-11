@@ -672,6 +672,50 @@ body { display: flex; flex-direction: column; }
 }
 .add-theorem:active { transform: translateY(1px); }
 
+/* ---- Font picker ---- */
+.font-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 400px;
+}
+.font-search {
+  font-family: var(--mono);
+  font-size: 12px;
+  background: var(--paper-soft);
+  border: 1px solid var(--rule);
+  border-bottom: none;
+  padding: 7px 10px;
+  color: var(--ink);
+  outline: none;
+  width: 100%;
+  box-sizing: border-box;
+  transition: border-color 120ms ease;
+}
+.font-search:focus { border-color: var(--ink-soft); }
+.font-search::placeholder { color: var(--ink-faint); font-style: italic; }
+#font-select {
+  font-family: var(--mono);
+  font-size: 12px;
+  background: var(--paper-soft);
+  border: 1px solid var(--rule);
+  color: var(--ink);
+  outline: none;
+  width: 100%;
+  box-sizing: border-box;
+  transition: border-color 120ms ease;
+}
+#font-select:focus { border-color: var(--ink-soft); }
+#font-select option { padding: 3px 8px; }
+.font-hint {
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ink-faint);
+  margin: 0;
+}
+
 /* ---- Box-style option checkboxes (no border / sharp corners) ---- */
 .env-options {
   display: flex;

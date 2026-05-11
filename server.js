@@ -58,7 +58,7 @@ const POSTAMBLE = `\n\\end{document}\n`;
 
 // --- helpers ----------------------------------------------------------------
 
-function buildTexSource(userInput, extraPreamble) {
+function buildTexSource(userInput, extraPreamble, engine) {
   const src = userInput.trimEnd();
   // Embed the original LaTeX source in /Subject as base64. Base64 only uses
   // [A-Za-z0-9+/=] which is safe in both TeX and PDF strings — no escaping
@@ -70,15 +70,14 @@ function buildTexSource(userInput, extraPreamble) {
   // round-tripped via the PDF.
   const sourceB64 = Buffer.from(src, "utf8").toString("base64");
   const subject = SOURCE_MARKER + sourceB64;
-  const pdfInfo =
-    `\\pdfinfo{\n` +
-    `  /Title (Formulae)\n` +
-    `  /Subject (${subject})\n` +
-    `  /Creator (Formulae)\n` +
-    `}\n`;
+  // XeLaTeX routes through dvipdfmx and does not support \pdfinfo; use the
+  // dvipdfmx special instead.
+  const metaBlock = engine === "xelatex"
+    ? `\\special{pdf: docinfo << /Title (Formulae) /Subject (${subject}) /Creator (Formulae) >>}\n`
+    : `\\pdfinfo{\n  /Title (Formulae)\n  /Subject (${subject})\n  /Creator (Formulae)\n}\n`;
   const extra = (extraPreamble || "").trim();
   const extraBlock = extra ? extra + "\n" : "";
-  return PREAMBLE_HEAD + extraBlock + pdfInfo + PREAMBLE_BEGIN + src + POSTAMBLE;
+  return PREAMBLE_HEAD + extraBlock + metaBlock + PREAMBLE_BEGIN + src + POSTAMBLE;
 }
 
 async function makeTempDir() {
@@ -135,6 +134,39 @@ async function findPdflatex() {
 
   throw new Error(
     "pdflatex not found. Make sure MacTeX is installed and /Library/TeX/texbin is on PATH."
+  );
+}
+
+let cachedXelatexPath = null;
+async function findXelatex() {
+  if (cachedXelatexPath) return cachedXelatexPath;
+
+  try {
+    const { stdout } = await execP("which xelatex", {
+      env: { ...process.env, PATH: process.env.PATH || "" },
+    });
+    const found = stdout.trim();
+    if (found) { cachedXelatexPath = found; return found; }
+  } catch (_) {}
+
+  const candidates = [
+    "/Library/TeX/texbin/xelatex",
+    "/usr/local/texlive/2024/bin/universal-darwin/xelatex",
+    "/usr/local/texlive/2024/bin/x86_64-darwin/xelatex",
+    "/usr/local/texlive/2023/bin/universal-darwin/xelatex",
+    "/usr/local/texlive/2023/bin/x86_64-darwin/xelatex",
+    "/opt/homebrew/bin/xelatex",
+  ];
+  for (const p of candidates) {
+    try {
+      await fsp.access(p, fs.constants.X_OK);
+      cachedXelatexPath = p;
+      return p;
+    } catch (_) {}
+  }
+
+  throw new Error(
+    "xelatex not found. Make sure MacTeX is installed and /Library/TeX/texbin is on PATH."
   );
 }
 
@@ -276,8 +308,8 @@ async function extractLatexFromPdfBuffer(buf) {
  *
  * Caller is responsible for cleaning up the returned workDir.
  */
-async function compilePdf(userLatex, extraPreamble) {
-  const pdflatex = await findPdflatex();
+async function compilePdf(userLatex, extraPreamble, engine) {
+  const engineBin = engine === "xelatex" ? await findXelatex() : await findPdflatex();
   const workDir = await makeTempDir();
   const jobname = "formula";
   const texPath = path.join(workDir, `${jobname}.tex`);
@@ -286,13 +318,13 @@ async function compilePdf(userLatex, extraPreamble) {
 
   await fsp.writeFile(
     texPath,
-    buildTexSource(userLatex, extraPreamble),
+    buildTexSource(userLatex, extraPreamble, engine),
     "utf8"
   );
 
   try {
     await execFileP(
-      pdflatex,
+      engineBin,
       [
         "-interaction=nonstopmode",
         "-halt-on-error",
@@ -323,13 +355,14 @@ async function compilePdf(userLatex, extraPreamble) {
 app.post("/api/compile", async (req, res) => {
   const userLatex = (req.body && req.body.latex) || "";
   const extraPreamble = (req.body && req.body.preamble) || "";
+  const engine = (req.body && req.body.engine) === "xelatex" ? "xelatex" : "pdflatex";
   if (!userLatex.trim()) {
     return res.status(400).json({ ok: false, error: "Empty input." });
   }
 
   let workDir;
   try {
-    const result = await compilePdf(userLatex, extraPreamble);
+    const result = await compilePdf(userLatex, extraPreamble, engine);
     workDir = result.workDir;
 
     try {
@@ -371,13 +404,14 @@ app.post("/api/compile", async (req, res) => {
 app.post("/api/preview", async (req, res) => {
   const userLatex = (req.body && req.body.latex) || "";
   const extraPreamble = (req.body && req.body.preamble) || "";
+  const engine = (req.body && req.body.engine) === "xelatex" ? "xelatex" : "pdflatex";
   if (!userLatex.trim()) {
     return res.status(400).json({ ok: false, error: "Empty input." });
   }
 
   let workDir;
   try {
-    const result = await compilePdf(userLatex, extraPreamble);
+    const result = await compilePdf(userLatex, extraPreamble, engine);
     workDir = result.workDir;
     const pdfBuffer = await fsp.readFile(result.pdfPath);
     res.setHeader("Content-Type", "application/pdf");
@@ -415,6 +449,46 @@ app.post("/api/recover", async (_req, res) => {
   const result = await extractLatexFromPdfBuffer(pdfBuffer);
   if (result.ok) res.json(result);
   else res.status(404).json(result);
+});
+
+/**
+ * List fonts available for fontspec (XeLaTeX). Returns:
+ *   - "Manrope" as a bundled entry if ./fonts/Manrope-Regular.ttf exists
+ *   - All system font families reported by fc-list (fontconfig)
+ */
+app.get("/api/fonts", async (_req, res) => {
+  const fonts = [];
+
+  // Bundled Manrope
+  const fontsDir = path.join(__dirname, "fonts");
+  try {
+    await fsp.access(path.join(fontsDir, "Manrope-Regular.ttf"), fs.constants.R_OK);
+    fonts.push({ name: "Manrope", source: "bundled", path: fontsDir + path.sep });
+  } catch (_) {}
+
+  // System fonts via fc-list (available on macOS with fontconfig / MacTeX)
+  try {
+    const { stdout } = await execP("fc-list : family", { timeout: 8000 });
+    const seen = new Set();
+    for (const line of stdout.split("\n")) {
+      // fc-list outputs "Family1,Family2" — take the canonical (first) name
+      const name = line.trim().split(",")[0].trim();
+      if (name && !seen.has(name)) {
+        seen.add(name);
+        fonts.push({ name, source: "system" });
+      }
+    }
+    // Sort system fonts alphabetically (bundled Manrope stays first)
+    fonts.sort((a, b) =>
+      a.source === "bundled" && b.source !== "bundled" ? -1 :
+      b.source === "bundled" && a.source !== "bundled" ?  1 :
+      a.name.localeCompare(b.name)
+    );
+  } catch (_) {
+    // fc-list unavailable — return whatever we have (possibly just Manrope)
+  }
+
+  res.json({ fonts });
 });
 
 app.get("/api/health", async (_req, res) => {

@@ -93,6 +93,24 @@
         </header>
 
         <section class="prblock">
+          <h2 class="prblock-title">Font</h2>
+          <p class="prblock-desc">
+            Choose a font for the compiled output. Picking anything other than the
+            default switches to XeLaTeX automatically.
+            <strong>Manrope</strong> (marked ★) is bundled; every other font is
+            loaded from your system via <code>fontspec</code>.
+          </p>
+          <div class="font-picker">
+            <input type="search" id="font-search" class="font-search"
+                   autocomplete="off" spellcheck="false" placeholder="search fonts…" />
+            <select id="font-select" size="6">
+              <option value="">Computer Modern (default · pdflatex)</option>
+            </select>
+            <p class="font-hint" id="font-hint">loading…</p>
+          </div>
+        </section>
+
+        <section class="prblock">
           <h2 class="prblock-title">Packages</h2>
           <p class="prblock-desc">Optional LaTeX packages. Each one is loaded only when checked.</p>
           <div class="pkg-list" id="pkg-list"><!-- populated by app.js --></div>
@@ -170,6 +188,10 @@
                 <input type="checkbox" id="polimi-sharp" />
                 sharp corners
               </label>
+              <label class="env-option">
+                <input type="checkbox" id="polimi-parens" />
+                <code>(name)</code> style
+              </label>
             </div>
             <div class="theorem-list-head simple-head">
               <span>name</span>
@@ -202,6 +224,10 @@
               <label class="env-option">
                 <input type="checkbox" id="custombar-sharp" />
                 sharp corners
+              </label>
+              <label class="env-option">
+                <input type="checkbox" id="custombar-parens" />
+                <code>(name)</code> style
               </label>
             </div>
             <div class="theorem-list-head simple-head">

@@ -89,7 +89,7 @@ async function runPreview() {
     res = await fetch("/api/preview", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ latex: text, preamble: buildPreambleString() }),
+      body: JSON.stringify({ latex: text, preamble: buildPreambleString(), engine: getCompileEngine() }),
       signal: controller.signal,
     });
   } catch (err) {
@@ -307,7 +307,7 @@ async function compile() {
     const res = await fetch("/api/compile", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ latex, preamble: buildPreambleString() }),
+      body: JSON.stringify({ latex, preamble: buildPreambleString(), engine: getCompileEngine() }),
     });
     const data = await res.json();
 
@@ -598,13 +598,22 @@ function buildTheoremBoxesPreamble(envs) {
   return header + "\n\n" + blocks.join("\n\n");
 }
 
-function buildPolimiBoxesPreamble(envs, sharp, noBorder) {
+// Title macro for the bar styles.
+// parens=true  → \textbf{Type} (name)   — "name" in normal weight inside parentheses
+// parens=false → \textbf{Type} -- name   — dash separator, fully bold (legacy)
+function barTitleMacro(parens) {
+  return parens
+    ? String.raw`\newcommand{\formulaetitle}[2]{{\bfseries #1}\ifstrempty{#2}{}{ (#2)}}`
+    : String.raw`\newcommand{\formulaetitle}[2]{{\bfseries #1}\ifstrempty{#2}{}{ -- #2}}`;
+}
+
+function buildPolimiBoxesPreamble(envs, sharp, noBorder, parens) {
   const valid = envs.filter((e) => e.name && ENV_NAME_RE.test(e.name));
   if (valid.length === 0) return "";
 
   const header = String.raw`\usepackage{etoolbox}
 \usepackage[most]{tcolorbox}
-\newcommand{\formulaetitle}[2]{#1\ifstrempty{#2}{}{ -- #2}}`;
+` + barTitleMacro(parens);
 
   const palette = String.raw`\definecolor{polimiboxaccent}{HTML}{102C53}
 \definecolor{polimiboxbg}{HTML}{F3F3F6}`;
@@ -616,7 +625,7 @@ function buildPolimiBoxesPreamble(envs, sharp, noBorder) {
   const blocks = valid.map((env) => String.raw`\newtcolorbox{${env.name}}[1][]{%
   colback=polimiboxbg, colframe=${frameColor},
   colbacktitle=polimiboxaccent, coltitle=white,
-  fonttitle=\bfseries, ${ruleOpt}, titlerule=0pt${arcOpts},
+  fonttitle=\normalfont, ${ruleOpt}, titlerule=0pt${arcOpts},
   toptitle=2pt, bottomtitle=2pt,
   title=\formulaetitle{${env.title}}{#1}
 }`);
@@ -624,13 +633,13 @@ function buildPolimiBoxesPreamble(envs, sharp, noBorder) {
   return header + "\n\n" + palette + "\n\n" + blocks.join("\n\n");
 }
 
-function buildCustomBarBoxesPreamble(envs, accentColor, bgColor, sharp, noBorder) {
+function buildCustomBarBoxesPreamble(envs, accentColor, bgColor, sharp, noBorder, parens) {
   const valid = envs.filter((e) => e.name && ENV_NAME_RE.test(e.name));
   if (valid.length === 0) return "";
 
   const header = String.raw`\usepackage{etoolbox}
 \usepackage[most]{tcolorbox}
-\newcommand{\formulaetitle}[2]{#1\ifstrempty{#2}{}{ -- #2}}`;
+` + barTitleMacro(parens);
 
   const accent = accentColor.replace("#", "").toUpperCase();
   const bg = bgColor.replace("#", "").toUpperCase();
@@ -645,7 +654,7 @@ function buildCustomBarBoxesPreamble(envs, accentColor, bgColor, sharp, noBorder
   const blocks = valid.map((env) => String.raw`\newtcolorbox{${env.name}}[1][]{%
   colback=customboxbg, colframe=${frameColor},
   colbacktitle=customboxaccent, coltitle=white,
-  fonttitle=\bfseries, ${ruleOpt}, titlerule=0pt${arcOpts},
+  fonttitle=\normalfont, ${ruleOpt}, titlerule=0pt${arcOpts},
   toptitle=2pt, bottomtitle=2pt,
   title=\formulaetitle{${env.title}}{#1}
 }`);
@@ -686,10 +695,17 @@ function loadPreambleSettings() {
           ? parsed.theoremBoxesPolimiNoBorder : true,
         theoremBoxesPolimiSharp: typeof parsed.theoremBoxesPolimiSharp === "boolean"
           ? parsed.theoremBoxesPolimiSharp : true,
+        theoremBoxesPolimiParens: typeof parsed.theoremBoxesPolimiParens === "boolean"
+          ? parsed.theoremBoxesPolimiParens : true,
         theoremBoxesCustomBarNoBorder: typeof parsed.theoremBoxesCustomBarNoBorder === "boolean"
           ? parsed.theoremBoxesCustomBarNoBorder : false,
         theoremBoxesCustomBarSharp: typeof parsed.theoremBoxesCustomBarSharp === "boolean"
           ? parsed.theoremBoxesCustomBarSharp : false,
+        theoremBoxesCustomBarParens: typeof parsed.theoremBoxesCustomBarParens === "boolean"
+          ? parsed.theoremBoxesCustomBarParens : true,
+        font:       typeof parsed.font === "string"       ? parsed.font       : null,
+        fontSource: typeof parsed.fontSource === "string" ? parsed.fontSource : null,
+        fontPath:   typeof parsed.fontPath === "string"   ? parsed.fontPath   : null,
         custom: typeof parsed.custom === "string" ? parsed.custom : "",
       };
     }
@@ -705,8 +721,13 @@ function loadPreambleSettings() {
     theoremBoxesCustomBarBg: "#F3F3F6",
     theoremBoxesPolimiNoBorder: true,
     theoremBoxesPolimiSharp: true,
+    theoremBoxesPolimiParens: true,
     theoremBoxesCustomBarNoBorder: false,
     theoremBoxesCustomBarSharp: false,
+    theoremBoxesCustomBarParens: true,
+    font: null,
+    fontSource: null,
+    fontPath: null,
     custom: "",
   };
 }
@@ -717,9 +738,27 @@ function savePreambleSettings(s) {
 
 let preambleSettings = loadPreambleSettings();
 
+function getCompileEngine() {
+  return preambleSettings.font ? "xelatex" : "pdflatex";
+}
+
+function buildFontPreamble() {
+  const { font, fontSource, fontPath } = preambleSettings;
+  if (!font) return "";
+  if (fontSource === "bundled" && fontPath) {
+    const p = fontPath.endsWith("/") || fontPath.endsWith("\\") ? fontPath : fontPath + "/";
+    return String.raw`\usepackage{fontspec}` + "\n" +
+      `\\setmainfont{${font}}[\n  Path=${p},\n  Extension=.ttf,\n  UprightFont=*-Regular,\n  BoldFont=*-Bold,\n  ItalicFont=*-Regular,\n  BoldItalicFont=*-Bold\n]`;
+  }
+  return String.raw`\usepackage{fontspec}` + `\n\\setmainfont{${font}}`;
+}
+
 // Build the preamble string that will be sent with each compile.
 function buildPreambleString() {
   const parts = [];
+  // Font must come first so fontspec is set up before tcolorbox and friends
+  const fontBlock = buildFontPreamble();
+  if (fontBlock) parts.push(fontBlock);
   for (const id of preambleSettings.packages) {
     const def = PACKAGES.find((p) => p.id === id);
     if (def) parts.push(def.code);
@@ -732,7 +771,8 @@ function buildPreambleString() {
     const block = buildPolimiBoxesPreamble(
       preambleSettings.theoremEnvironments,
       preambleSettings.theoremBoxesPolimiSharp,
-      preambleSettings.theoremBoxesPolimiNoBorder
+      preambleSettings.theoremBoxesPolimiNoBorder,
+      preambleSettings.theoremBoxesPolimiParens
     );
     if (block) parts.push(block);
   }
@@ -742,7 +782,8 @@ function buildPreambleString() {
       preambleSettings.theoremBoxesCustomBarAccent,
       preambleSettings.theoremBoxesCustomBarBg,
       preambleSettings.theoremBoxesCustomBarSharp,
-      preambleSettings.theoremBoxesCustomBarNoBorder
+      preambleSettings.theoremBoxesCustomBarNoBorder,
+      preambleSettings.theoremBoxesCustomBarParens
     );
     if (block) parts.push(block);
   }
@@ -830,13 +871,17 @@ $thmBoxCustomBar.addEventListener("change", () => {
 // ---- Box-style options (border / corner rounding) ----
 const $polimiNoBorder    = document.getElementById("polimi-no-border");
 const $polimiSharp       = document.getElementById("polimi-sharp");
+const $polimiParens      = document.getElementById("polimi-parens");
 const $custombarNoBorder = document.getElementById("custombar-no-border");
 const $custombarSharp    = document.getElementById("custombar-sharp");
+const $custombarParens   = document.getElementById("custombar-parens");
 
 $polimiNoBorder.checked    = preambleSettings.theoremBoxesPolimiNoBorder;
 $polimiSharp.checked       = preambleSettings.theoremBoxesPolimiSharp;
+$polimiParens.checked      = preambleSettings.theoremBoxesPolimiParens;
 $custombarNoBorder.checked = preambleSettings.theoremBoxesCustomBarNoBorder;
 $custombarSharp.checked    = preambleSettings.theoremBoxesCustomBarSharp;
+$custombarParens.checked   = preambleSettings.theoremBoxesCustomBarParens;
 
 $polimiNoBorder.addEventListener("change", () => {
   preambleSettings.theoremBoxesPolimiNoBorder = $polimiNoBorder.checked;
@@ -848,6 +893,11 @@ $polimiSharp.addEventListener("change", () => {
   savePreambleSettings(preambleSettings);
   schedulePreview();
 });
+$polimiParens.addEventListener("change", () => {
+  preambleSettings.theoremBoxesPolimiParens = $polimiParens.checked;
+  savePreambleSettings(preambleSettings);
+  schedulePreview();
+});
 $custombarNoBorder.addEventListener("change", () => {
   preambleSettings.theoremBoxesCustomBarNoBorder = $custombarNoBorder.checked;
   savePreambleSettings(preambleSettings);
@@ -855,6 +905,11 @@ $custombarNoBorder.addEventListener("change", () => {
 });
 $custombarSharp.addEventListener("change", () => {
   preambleSettings.theoremBoxesCustomBarSharp = $custombarSharp.checked;
+  savePreambleSettings(preambleSettings);
+  schedulePreview();
+});
+$custombarParens.addEventListener("change", () => {
+  preambleSettings.theoremBoxesCustomBarParens = $custombarParens.checked;
   savePreambleSettings(preambleSettings);
   schedulePreview();
 });
@@ -1046,6 +1101,66 @@ document.getElementById("palette-bg").addEventListener("input", (e) => {
 
 renderAllLists();
 renderPalettePresets();
+
+// ---- Font picker ----
+let availableFonts = [];
+
+function renderFontOptions(filter) {
+  const $sel = document.getElementById("font-select");
+  const lf = (filter || "").toLowerCase();
+  let list = lf ? availableFonts.filter(f => f.name.toLowerCase().includes(lf)) : availableFonts;
+
+  // Always keep the selected font visible even when filtered
+  if (preambleSettings.font && lf) {
+    const sel = availableFonts.find(f => f.name === preambleSettings.font);
+    if (sel && !list.some(f => f.name === sel.name)) list = [sel, ...list];
+  }
+
+  $sel.innerHTML = `<option value="">Computer Modern (default · pdflatex)</option>` +
+    list.map(f => {
+      const label = f.source === "bundled" ? `${f.name} ★` : f.name;
+      const sel   = preambleSettings.font === f.name ? " selected" : "";
+      return `<option value="${escAttr(f.name)}" data-source="${f.source}" data-path="${escAttr(f.path || "")}"${sel}>${escAttr(label)}</option>`;
+    }).join("");
+}
+
+fetch("/api/fonts")
+  .then(r => r.json())
+  .then(({ fonts }) => {
+    availableFonts = fonts || [];
+    // Refresh the stored path for any bundled font in case the server moved
+    if (preambleSettings.fontSource === "bundled" && preambleSettings.font) {
+      const match = availableFonts.find(f => f.name === preambleSettings.font && f.source === "bundled");
+      if (match) { preambleSettings.fontPath = match.path; savePreambleSettings(preambleSettings); }
+    }
+    renderFontOptions("");
+    const $hint = document.getElementById("font-hint");
+    if ($hint) $hint.textContent = availableFonts.length
+      ? `${availableFonts.length} font${availableFonts.length !== 1 ? "s" : ""} available`
+      : "no fonts found — install fontconfig or check ./fonts/";
+  })
+  .catch(() => {
+    const $hint = document.getElementById("font-hint");
+    if ($hint) $hint.textContent = "could not load font list";
+  });
+
+document.getElementById("font-search").addEventListener("input", e => renderFontOptions(e.target.value));
+
+document.getElementById("font-select").addEventListener("change", () => {
+  const $sel = document.getElementById("font-select");
+  const opt  = $sel.options[$sel.selectedIndex];
+  if (!opt.value) {
+    preambleSettings.font = null;
+    preambleSettings.fontSource = null;
+    preambleSettings.fontPath = null;
+  } else {
+    preambleSettings.font       = opt.value;
+    preambleSettings.fontSource = opt.dataset.source;
+    preambleSettings.fontPath   = opt.dataset.path || null;
+  }
+  savePreambleSettings(preambleSettings);
+  schedulePreview();
+});
 
 // Custom preamble textarea
 const $customPreamble = document.getElementById("custom-preamble");

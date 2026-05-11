@@ -81,5 +81,8 @@ formulae/
     ├── index.html
     ├── style.css
     └── app.js         # live preview + compile button
+└── fonts/
 ```
+
+To have Manrope, download https://github.com/davelab6/manrope/tree/master/ttf%20format%20(legacy) and copy it inside the `fonts/` directory.
 
