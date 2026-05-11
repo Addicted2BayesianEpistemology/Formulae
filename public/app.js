@@ -706,6 +706,7 @@ function loadPreambleSettings() {
         font:       typeof parsed.font === "string"       ? parsed.font       : null,
         fontSource: typeof parsed.fontSource === "string" ? parsed.fontSource : null,
         fontPath:   typeof parsed.fontPath === "string"   ? parsed.fontPath   : null,
+        mathFont: typeof parsed.mathFont === "boolean" ? parsed.mathFont : false,
         custom: typeof parsed.custom === "string" ? parsed.custom : "",
       };
     }
@@ -728,6 +729,7 @@ function loadPreambleSettings() {
     font: null,
     fontSource: null,
     fontPath: null,
+    mathFont: false,
     custom: "",
   };
 }
@@ -743,14 +745,22 @@ function getCompileEngine() {
 }
 
 function buildFontPreamble() {
-  const { font, fontSource, fontPath } = preambleSettings;
+  const { font, fontSource, fontPath, mathFont } = preambleSettings;
   if (!font) return "";
+  let block;
+  // Use \setsansfont + \sfdefault (not \setmainfont) so that \rmdefault stays
+  // as Latin Modern. Operator names like \sin use the roman family internally,
+  // so keeping \rm as LM prevents them from bleeding into the custom font.
   if (fontSource === "bundled" && fontPath) {
     const p = fontPath.endsWith("/") || fontPath.endsWith("\\") ? fontPath : fontPath + "/";
-    return String.raw`\usepackage{fontspec}` + "\n" +
-      `\\setmainfont{${font}}[\n  Path=${p},\n  Extension=.ttf,\n  UprightFont=*-Regular,\n  BoldFont=*-Bold,\n  ItalicFont=*-Regular,\n  BoldItalicFont=*-Bold\n]`;
+    block = String.raw`\usepackage{fontspec}` + "\n" +
+      `\\setsansfont{${font}}[\n  Path=${p},\n  Extension=.ttf,\n  UprightFont=*-Regular,\n  BoldFont=*-Bold,\n  ItalicFont=*-Regular,\n  BoldItalicFont=*-Bold\n]\n\\renewcommand{\\familydefault}{\\sfdefault}`;
+  } else {
+    block = String.raw`\usepackage{fontspec}` + `\n\\setsansfont{${font}}\n\\renewcommand{\\familydefault}{\\sfdefault}`;
   }
-  return String.raw`\usepackage{fontspec}` + `\n\\setmainfont{${font}}`;
+  block += "\n\\usepackage{unicode-math}\n\\setmathfont{latinmodern-math.otf}";
+  if (mathFont) block += "\n\\usepackage[italic,defaultmathsizes]{mathastext}";
+  return block;
 }
 
 // Build the preamble string that will be sent with each compile.
@@ -1158,6 +1168,17 @@ document.getElementById("font-select").addEventListener("change", () => {
     preambleSettings.fontSource = opt.dataset.source;
     preambleSettings.fontPath   = opt.dataset.path || null;
   }
+  document.getElementById("math-font-row").hidden = !preambleSettings.font;
+  savePreambleSettings(preambleSettings);
+  schedulePreview();
+});
+
+const $mathFontRow = document.getElementById("math-font-row");
+$mathFontRow.hidden = !preambleSettings.font;
+const $mathFontCb = document.getElementById("math-font");
+$mathFontCb.checked = preambleSettings.mathFont;
+$mathFontCb.addEventListener("change", () => {
+  preambleSettings.mathFont = $mathFontCb.checked;
   savePreambleSettings(preambleSettings);
   schedulePreview();
 });
