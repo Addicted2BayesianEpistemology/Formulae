@@ -247,6 +247,26 @@
         </section>
 
         <section class="prblock">
+          <h2 class="prblock-title">Assets</h2>
+          <p class="prblock-desc">
+            Drop in images and figures to reference from your LaTeX. Supported:
+            <code>.png</code>, <code>.jpg</code>, <code>.pdf</code>,
+            <code>.eps</code>. Use them as
+            <code>\includegraphics{name.ext}</code> (or inside a TikZ
+            <code>\node</code>); the <code>graphicx</code> package is loaded
+            automatically when at least one file is uploaded. Files persist on
+            disk in <code>./user-assets/</code>.
+          </p>
+          <label class="asset-drop" id="asset-drop">
+            <input type="file" id="asset-file" multiple
+                   accept=".png,.jpg,.jpeg,.pdf,.eps,image/png,image/jpeg,image/eps,application/pdf,application/postscript" />
+            <span class="asset-drop-text">drop files here · or click to choose</span>
+          </label>
+          <p class="asset-hint" id="asset-hint"></p>
+          <div class="asset-list" id="asset-list"><!-- rendered by app.js --></div>
+        </section>
+
+        <section class="prblock">
           <h2 class="prblock-title">Custom preamble</h2>
           <p class="prblock-desc">
             Any LaTeX you put here is inserted verbatim before <code>\begin{document}</code>

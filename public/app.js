@@ -769,6 +769,9 @@ function buildPreambleString() {
   // Font must come first so fontspec is set up before tcolorbox and friends
   const fontBlock = buildFontPreamble();
   if (fontBlock) parts.push(fontBlock);
+  // Auto-load graphicx so uploaded assets can be \includegraphics'd without
+  // the user having to remember to toggle a package.
+  if (userAssets.length > 0) parts.push("\\usepackage{graphicx}");
   for (const id of preambleSettings.packages) {
     const def = PACKAGES.find((p) => p.id === id);
     if (def) parts.push(def.code);
@@ -1202,3 +1205,165 @@ $customPreamble.addEventListener("keydown", (e) => {
     schedulePreview();
   }
 });
+
+// =========================================================================
+// Assets (user uploads — images, PDFs, SVGs)
+// =========================================================================
+//
+// Files live on the server in ./user-assets and are made findable by the
+// LaTeX engine via TEXINPUTS (set per compile). When the list is non-empty
+// `\usepackage{graphicx}` is auto-prepended to the preamble so users can
+// `\includegraphics{name.ext}` right away.
+
+let userAssets = [];
+
+const $assetDrop = document.getElementById("asset-drop");
+const $assetFile = document.getElementById("asset-file");
+const $assetList = document.getElementById("asset-list");
+const $assetHint = document.getElementById("asset-hint");
+
+function fmtBytes(n) {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function arrayBufferToBase64(buf) {
+  // Chunked conversion — String.fromCharCode.apply blows the stack on
+  // anything more than a few hundred KB if you hand it the whole buffer.
+  const bytes = new Uint8Array(buf);
+  let bin = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
+function renderAssetList() {
+  if (userAssets.length === 0) {
+    $assetList.innerHTML =
+      '<p class="asset-empty">no assets uploaded yet</p>';
+    return;
+  }
+  $assetList.innerHTML = userAssets
+    .map((a) => {
+      const snippet = `\\includegraphics{${a.name}}`;
+      return `
+        <div class="asset-row" data-name="${escAttr(a.name)}">
+          <span class="asset-icon">${escAttr(a.ext)}</span>
+          <span class="asset-info">
+            <span class="asset-name">${escAttr(a.name)}</span>
+            <span class="asset-size">${fmtBytes(a.size)}</span>
+          </span>
+          <button class="asset-copy" type="button"
+                  title="click to copy">${escAttr(snippet)}</button>
+          <button class="asset-delete" type="button"
+                  aria-label="delete asset">×</button>
+        </div>`;
+    })
+    .join("");
+
+  $assetList.querySelectorAll(".asset-row").forEach((row) => {
+    const name = row.dataset.name;
+
+    row.querySelector(".asset-delete").addEventListener("click", async () => {
+      if (!confirm(`Delete "${name}"?`)) return;
+      try {
+        await fetch("/api/assets/" + encodeURIComponent(name), {
+          method: "DELETE",
+        });
+      } catch (_) {}
+      await refreshAssetList();
+    });
+
+    row.querySelector(".asset-copy").addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      const text = btn.textContent;
+      try {
+        await navigator.clipboard.writeText(text);
+        btn.classList.add("is-copied");
+        setTimeout(() => btn.classList.remove("is-copied"), 900);
+      } catch (_) {
+        // Clipboard API can fail on http; insert into the source instead.
+        insertAtCursor($src, text);
+        $src.focus();
+        schedulePreview();
+      }
+    });
+  });
+}
+
+async function refreshAssetList() {
+  try {
+    const r = await fetch("/api/assets");
+    const d = await r.json();
+    userAssets = Array.isArray(d.assets) ? d.assets : [];
+  } catch (_) {
+    userAssets = [];
+  }
+  renderAssetList();
+  // graphicx may need to be (un)loaded — re-render preview.
+  schedulePreview();
+}
+
+async function uploadFiles(fileList) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  $assetHint.textContent = `uploading ${files.length} file${files.length !== 1 ? "s" : ""}…`;
+  const errs = [];
+  let ok = 0;
+  for (const file of files) {
+    if (file.size > 50 * 1024 * 1024) {
+      errs.push(`${file.name}: too large (max 50 MB)`);
+      continue;
+    }
+    try {
+      const buf = await file.arrayBuffer();
+      const dataBase64 = arrayBufferToBase64(buf);
+      const r = await fetch("/api/assets", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: file.name, dataBase64 }),
+      });
+      const d = await r.json();
+      if (d.ok) ok++;
+      else errs.push(`${file.name}: ${d.error || "upload failed"}`);
+    } catch (e) {
+      errs.push(`${file.name}: ${e.message || e}`);
+    }
+  }
+  if (errs.length) {
+    $assetHint.textContent = errs.join(" · ");
+  } else {
+    $assetHint.textContent = `uploaded ${ok} file${ok !== 1 ? "s" : ""}`;
+  }
+  await refreshAssetList();
+}
+
+$assetFile.addEventListener("change", () => {
+  uploadFiles($assetFile.files);
+  // reset so the same file can be re-picked later
+  $assetFile.value = "";
+});
+
+["dragenter", "dragover"].forEach((ev) => {
+  $assetDrop.addEventListener(ev, (e) => {
+    e.preventDefault();
+    $assetDrop.classList.add("is-drag");
+  });
+});
+["dragleave", "dragend"].forEach((ev) => {
+  $assetDrop.addEventListener(ev, () => {
+    $assetDrop.classList.remove("is-drag");
+  });
+});
+$assetDrop.addEventListener("drop", (e) => {
+  e.preventDefault();
+  $assetDrop.classList.remove("is-drag");
+  if (e.dataTransfer && e.dataTransfer.files) {
+    uploadFiles(e.dataTransfer.files);
+  }
+});
+
+refreshAssetList();

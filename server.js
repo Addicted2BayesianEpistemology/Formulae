@@ -29,8 +29,36 @@ const execP = promisify(exec);
 const PORT = process.env.PORT || 4711;
 const app = express();
 
-app.use(express.json({ limit: "2mb" }));
+// Most routes carry tiny JSON bodies (LaTeX source + flags). Asset uploads
+// can be up to ~60mb of base64, so we install two parsers and pick per route.
+const jsonSmall = express.json({ limit: "2mb" });
+const jsonLarge = express.json({ limit: "60mb" });
+
 app.use(express.static(path.join(__dirname, "public")));
+
+// --- User assets ------------------------------------------------------------
+// Images / PDFs / SVGs the user uploads in the preamble tab. They're stored
+// in ./user-assets and made visible to (pdf|xe)latex via TEXINPUTS on each
+// compile, so users can `\includegraphics{name}` (and the like) from a TikZ
+// picture without copying anything into the temp dir.
+const ASSETS_DIR = path.join(__dirname, "user-assets");
+const ALLOWED_ASSET_EXTS = [".png", ".jpg", ".jpeg", ".pdf", ".eps"];
+const MAX_ASSET_BYTES = 50 * 1024 * 1024;
+
+async function ensureAssetsDir() {
+  await fsp.mkdir(ASSETS_DIR, { recursive: true });
+}
+
+// Strip directory components, normalise to a safe charset, refuse hidden files.
+function sanitizeAssetName(raw) {
+  const base = path.basename(String(raw || ""));
+  const cleaned = base.replace(/[^A-Za-z0-9._-]/g, "_").replace(/^\.+/, "");
+  return cleaned;
+}
+
+function assetExt(name) {
+  return path.extname(name).toLowerCase();
+}
 
 // --- LaTeX preamble ---------------------------------------------------------
 // We compile every formula in `standalone`, which uses the `preview` package
@@ -322,6 +350,11 @@ async function compilePdf(userLatex, extraPreamble, engine) {
     "utf8"
   );
 
+  // Make user-uploaded assets findable by graphicx/\input/etc. without
+  // copying them into the temp dir. Trailing colon = "and then the default
+  // texmf search paths".
+  const texInputs = `${ASSETS_DIR}:${process.env.TEXINPUTS || ""}`;
+
   try {
     await execFileP(
       engineBin,
@@ -331,7 +364,11 @@ async function compilePdf(userLatex, extraPreamble, engine) {
         `-jobname=${jobname}`,
         texPath,
       ],
-      { cwd: workDir, timeout: 30000 }
+      {
+        cwd: workDir,
+        timeout: 30000,
+        env: { ...process.env, TEXINPUTS: texInputs },
+      }
     );
   } catch (compileErr) {
     const detail = await extractTexError(logPath);
@@ -352,7 +389,7 @@ async function compilePdf(userLatex, extraPreamble, engine) {
   return { workDir, pdfPath };
 }
 
-app.post("/api/compile", async (req, res) => {
+app.post("/api/compile", jsonSmall, async (req, res) => {
   const userLatex = (req.body && req.body.latex) || "";
   const extraPreamble = (req.body && req.body.preamble) || "";
   const engine = (req.body && req.body.engine) === "xelatex" ? "xelatex" : "pdflatex";
@@ -401,7 +438,7 @@ app.post("/api/compile", async (req, res) => {
  * raw PDF back to the client. The client renders it via PDF.js. On compile
  * error, we return JSON with the parsed error log instead.
  */
-app.post("/api/preview", async (req, res) => {
+app.post("/api/preview", jsonSmall, async (req, res) => {
   const userLatex = (req.body && req.body.latex) || "";
   const extraPreamble = (req.body && req.body.preamble) || "";
   const engine = (req.body && req.body.engine) === "xelatex" ? "xelatex" : "pdflatex";
@@ -491,6 +528,82 @@ app.get("/api/fonts", async (_req, res) => {
   res.json({ fonts });
 });
 
+app.get("/api/assets", async (_req, res) => {
+  try {
+    await ensureAssetsDir();
+    const entries = await fsp.readdir(ASSETS_DIR);
+    const assets = [];
+    for (const name of entries) {
+      const ext = assetExt(name);
+      if (!ALLOWED_ASSET_EXTS.includes(ext)) continue;
+      try {
+        const st = await fsp.stat(path.join(ASSETS_DIR, name));
+        if (st.isFile()) {
+          assets.push({ name, size: st.size, ext: ext.slice(1) });
+        }
+      } catch (_) {}
+    }
+    assets.sort((a, b) => a.name.localeCompare(b.name));
+    res.json({ ok: true, assets });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e.message || e) });
+  }
+});
+
+app.post("/api/assets", jsonLarge, async (req, res) => {
+  try {
+    await ensureAssetsDir();
+    const safe = sanitizeAssetName((req.body && req.body.name) || "");
+    if (!safe) {
+      return res.status(400).json({ ok: false, error: "Invalid filename." });
+    }
+    const ext = assetExt(safe);
+    if (!ALLOWED_ASSET_EXTS.includes(ext)) {
+      return res.status(400).json({
+        ok: false,
+        error: `Unsupported extension ${ext || "(none)"}. Allowed: ${ALLOWED_ASSET_EXTS.join(", ")}`,
+      });
+    }
+    const b64 = (req.body && req.body.dataBase64) || "";
+    let buf;
+    try { buf = Buffer.from(b64, "base64"); }
+    catch (_) { return res.status(400).json({ ok: false, error: "Could not decode file data." }); }
+    if (!buf || buf.length === 0) {
+      return res.status(400).json({ ok: false, error: "Empty file." });
+    }
+    if (buf.length > MAX_ASSET_BYTES) {
+      return res.status(413).json({ ok: false, error: "File too large (max 50 MB)." });
+    }
+    await fsp.writeFile(path.join(ASSETS_DIR, safe), buf);
+    res.json({ ok: true, name: safe, size: buf.length });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e.message || e) });
+  }
+});
+
+app.delete("/api/assets/:name", async (req, res) => {
+  try {
+    const safe = sanitizeAssetName(req.params.name);
+    if (!safe || !ALLOWED_ASSET_EXTS.includes(assetExt(safe))) {
+      return res.status(400).json({ ok: false, error: "Invalid filename." });
+    }
+    const target = path.join(ASSETS_DIR, safe);
+    // Belt-and-braces: confirm the resolved path is still inside ASSETS_DIR
+    // before unlinking.
+    const root = path.resolve(ASSETS_DIR) + path.sep;
+    if (!path.resolve(target).startsWith(root)) {
+      return res.status(400).json({ ok: false, error: "Path escapes assets directory." });
+    }
+    await fsp.unlink(target);
+    res.json({ ok: true });
+  } catch (e) {
+    if (e.code === "ENOENT") {
+      return res.status(404).json({ ok: false, error: "Not found." });
+    }
+    res.status(500).json({ ok: false, error: String(e.message || e) });
+  }
+});
+
 app.get("/api/health", async (_req, res) => {
   try {
     const p = await findPdflatex();
@@ -499,6 +612,8 @@ app.get("/api/health", async (_req, res) => {
     res.json({ ok: false, error: String(e.message || e), platform: process.platform });
   }
 });
+
+ensureAssetsDir().catch(() => {}); // best-effort, route also retries
 
 app.listen(PORT, "127.0.0.1", () => {
   const url = `http://localhost:${PORT}`;
