@@ -296,6 +296,10 @@
         <span id="status">ready</span>
       </div>
       <div class="action-group">
+        <input type="file" id="recover-file" accept=".pdf,application/pdf" hidden />
+        <button id="recover-browse" class="press press--ghost" title="Choose a PDF file on disk and recover its LaTeX source">
+          <span class="press-label">Recover from File</span>
+        </button>
         <button id="recover" class="press press--ghost" title="Read whatever PDF is on the clipboard and recover its LaTeX source">
           <span class="press-label">Recover from Clipboard</span>
         </button>

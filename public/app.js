@@ -351,38 +351,89 @@ $src.addEventListener("keydown", (e) => {
   }
 });
 
-// ---------- Recover LaTeX from a Formulae PDF on the clipboard ----------
+// ---------- Recover LaTeX from a Formulae PDF ----------
 // The compiled PDF carries the source LaTeX in /Subject (base64-encoded with
-// a `FORMULAE/v1/` marker). The user copies a formula in PowerPoint and
-// clicks "Recover" — the server reads the PDF directly from the clipboard
-// (osascript) and returns whatever LaTeX it can extract.
+// a `FORMULAE/v1/` marker). Two ways in:
+//   - "Recover from Clipboard": the user copies a formula in PowerPoint and
+//     the server reads the PDF straight off the clipboard (osascript).
+//   - "Recover from File": the user browses for a .pdf and we POST its bytes.
+// Either way the server returns whatever LaTeX it can extract.
 
-const $recover = document.getElementById("recover");
+const $recover       = document.getElementById("recover");
+const $recoverBrowse = document.getElementById("recover-browse");
+const $recoverFile   = document.getElementById("recover-file");
+
+function setRecoverBusy(busy) {
+  $recover.disabled = busy;
+  $recoverBrowse.disabled = busy;
+}
+
+// Drop recovered source into the editor, persist it and re-render.
+function applyRecoveredLatex(latex, doneMessage) {
+  $src.value = latex;
+  try { localStorage.setItem(STORAGE_KEY, $src.value); } catch (_) {}
+  $src.focus();
+  $src.setSelectionRange($src.value.length, $src.value.length);
+  schedulePreview();
+  setStatus("ok", doneMessage);
+}
+
+// Long filenames would push the status line out of shape.
+function shortName(name, max = 32) {
+  return name.length > max ? name.slice(0, max - 1) + "…" : name;
+}
 
 async function recoverFromClipboard() {
-  $recover.disabled = true;
+  setRecoverBusy(true);
   setStatus("busy", "reading clipboard…");
   try {
     const res = await fetch("/api/recover", { method: "POST" });
     const data = await res.json();
     if (data.ok && typeof data.latex === "string") {
-      $src.value = data.latex;
-      try { localStorage.setItem(STORAGE_KEY, $src.value); } catch (_) {}
-      $src.focus();
-      $src.setSelectionRange($src.value.length, $src.value.length);
-      schedulePreview();
-      setStatus("ok", "loaded from clipboard · edit and ⌘⏎ to recompile");
+      applyRecoveredLatex(data.latex, "loaded from clipboard · edit and ⌘⏎ to recompile");
     } else {
       setStatus("err", data.error || "no Formulae source on clipboard");
     }
   } catch (e) {
     setStatus("err", "recover failed");
   } finally {
-    $recover.disabled = false;
+    setRecoverBusy(false);
+  }
+}
+
+// The picked file is POSTed as raw bytes; the server never writes it to disk.
+async function recoverFromFile(file) {
+  if (!file) return;
+  const label = shortName(file.name);
+  setRecoverBusy(true);
+  setStatus("busy", `reading ${label}…`);
+  try {
+    const res = await fetch("/api/recover-file", {
+      method: "POST",
+      headers: { "Content-Type": "application/pdf" },
+      body: file,
+    });
+    const data = await res.json();
+    if (data.ok && typeof data.latex === "string") {
+      applyRecoveredLatex(data.latex, `loaded from ${label} · edit and ⌘⏎ to recompile`);
+    } else {
+      setStatus("err", data.error || "no Formulae source in that PDF");
+    }
+  } catch (e) {
+    setStatus("err", "recover failed");
+  } finally {
+    setRecoverBusy(false);
   }
 }
 
 $recover.addEventListener("click", recoverFromClipboard);
+$recoverBrowse.addEventListener("click", () => $recoverFile.click());
+$recoverFile.addEventListener("change", () => {
+  const file = $recoverFile.files && $recoverFile.files[0];
+  // Clear first, so picking the same file twice still fires `change`.
+  $recoverFile.value = "";
+  recoverFromFile(file);
+});
 
 // =========================================================================
 // Tabs + preamble settings

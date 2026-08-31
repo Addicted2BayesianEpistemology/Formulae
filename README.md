@@ -55,8 +55,12 @@ Then open <http://localhost:4711> in your browser. Press **Ctrl+C** to stop.
 2. Press **⌘ Return** (or click *Compile & Copy*).
 3. Switch to PowerPoint / Keynote / Word and **⌘ V**. The formula pastes as a vector — scales and prints crisply at any size.
 
-To retrieve the LaTeX source of a formula you previously compiled, copy the pasted PDF object in PowerPoint (or any other app) and click Recover from clipboard.
-This only works with PDFs produced by Formulae — the source is embedded invisibly at compile time and extracted on demand.
+To retrieve the LaTeX source of a formula you previously compiled, either:
+
+- copy the pasted PDF object in PowerPoint (or any other app) and click **Recover from Clipboard**, or
+- click **Recover from File** and browse to a `.pdf` on disk.
+
+This only works with PDFs produced by Formulae — the source is embedded invisibly at compile time and extracted on demand. The browsed file is read in memory and never written to disk by the server.
 
 The chips above the editor (fraction, integral, sum, matrix, …) insert ready-made templates at the cursor.
 

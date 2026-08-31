@@ -30,9 +30,11 @@ const PORT = process.env.PORT || 4711;
 const app = express();
 
 // Most routes carry tiny JSON bodies (LaTeX source + flags). Asset uploads
-// can be up to ~60mb of base64, so we install two parsers and pick per route.
+// can be up to ~60mb of base64, and source recovery from a browsed file posts
+// the PDF as raw bytes, so we install three parsers and pick per route.
 const jsonSmall = express.json({ limit: "2mb" });
 const jsonLarge = express.json({ limit: "60mb" });
+const pdfRaw = express.raw({ type: "application/pdf", limit: "60mb" });
 
 app.use(express.static(path.join(__dirname, "public")));
 
@@ -481,6 +483,28 @@ app.post("/api/recover", async (_req, res) => {
     return res
       .status(404)
       .json({ ok: false, error: "Clipboard PDF was empty." });
+  }
+
+  const result = await extractLatexFromPdfBuffer(pdfBuffer);
+  if (result.ok) res.json(result);
+  else res.status(404).json(result);
+});
+
+/**
+ * Same recovery, but from a PDF the user picked in a file dialog rather than
+ * one sitting on the clipboard. The body is the raw PDF (Content-Type:
+ * application/pdf) — no base64 round-trip, and nothing is written to disk.
+ */
+app.post("/api/recover-file", pdfRaw, async (req, res) => {
+  const pdfBuffer = req.body;
+  // express.raw() leaves req.body as {} when the Content-Type doesn't match.
+  if (!Buffer.isBuffer(pdfBuffer) || !pdfBuffer.length) {
+    return res.status(400).json({ ok: false, error: "No PDF received." });
+  }
+  if (pdfBuffer.subarray(0, 5).toString("latin1") !== "%PDF-") {
+    return res
+      .status(400)
+      .json({ ok: false, error: "That file isn't a PDF." });
   }
 
   const result = await extractLatexFromPdfBuffer(pdfBuffer);
