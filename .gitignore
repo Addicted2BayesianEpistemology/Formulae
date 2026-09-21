@@ -1,1 +1,10 @@
 node_modules
+fonts/.DS_Store
+fonts/Manrope-Bold.ttf
+fonts/Manrope-ExtraBold.ttf
+fonts/Manrope-ExtraLight.ttf
+fonts/Manrope-Light.ttf
+fonts/Manrope-Medium.ttf
+fonts/Manrope-Regular.ttf
+fonts/Manrope-SemiBold.ttf
+.DS_Store
